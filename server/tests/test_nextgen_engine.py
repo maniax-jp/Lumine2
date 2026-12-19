@@ -126,6 +126,18 @@ class EngineTests(unittest.TestCase):
         client.post(endpoint, json=dict(api_key=None)).raise_for_status()
         self.assertIsNone(server._control.settings().api_key)
 
+    def test_direct_reasoning_context(self):
+        server = direct_server()
+        client = TestClient(server.app)
+        server._direct_history.append([dict(role="assistant", content="prior")])
+        user = dict(role="user", content=[dict(type="image_url", image_url=frame())])
+        with patch.object(presets, "complete", return_value=IDLE):
+            response = client.post("/v1/chat/completions", json=dict(
+                messages=[user], include_reasoning_context=True))
+        self.assertEqual(response.json()["reasoning_context"], dict(
+            history=server._direct_history, reasoning_history_rounds=15,
+            action_frames_before_current=1, action_window_frames=120))
+
     def test_direct(self):
         server = direct_server()
         client = TestClient(server.app)

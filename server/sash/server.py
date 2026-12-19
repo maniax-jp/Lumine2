@@ -1490,6 +1490,7 @@ def _prepare_chat(messages: list[dict], streaming: bool = False) -> tuple:
 #   response is sent.  REASONING_REFRESH_EVERY=N (default 0, disabled) flushes all
 #   model caches after every N thoughts and rebuilds the retained reasoning
 #   prefix from scratch, preserving the logical history.
+_direct_history = []  # DirectEngine currently produces actions without reasoning turns.
 _reasoning = True
 _reasoning_history_rounds = 15
 _action_window_frames = 120
@@ -2011,6 +2012,7 @@ def _reset_session(source="control_instruction"):
                 _planner.reset()
                 _direct.last_error = None
                 _direct.frames.clear()
+                _direct_history.clear()
                 _direct.last_parse_error = None
             else:
                 _drain_pending_context_compact_locked()
@@ -2024,11 +2026,13 @@ def _reset_session(source="control_instruction"):
 install_routes(app, _control, _planner, _reset_session)
 
 
-def _simple_completion(reply, stream, cid, model):
+def _simple_completion(reply, stream, cid, model, reasoning_context=None):
     base = dict(id=cid, created=int(time.time()), model=model, control=_control.summary())
     usage = dict(prompt_tokens=0, completion_tokens=0, total_tokens=0)
     message = dict(role="assistant", content=reply)
     if not stream:
+        if reasoning_context is not None:
+            base["reasoning_context"] = reasoning_context
         return dict(**base, object="chat.completion", usage=usage,
                     choices=[dict(index=0, message=message, finish_reason="stop")])
     base["object"] = "chat.completion.chunk"
@@ -2104,8 +2108,25 @@ async def chat_completions(request: Request):
     model_name = settings.model_name if _direct else os.path.basename(MODEL_PATH)
     cid        = f"chatcmpl-{uuid.uuid4().hex}"
 
+    want_context = _reasoning and include_ctx and not stream
+
+    def simple_context():
+        # Caller holds _inference_lock.
+        if _direct:
+            return dict(history=list(_direct_history),
+                        reasoning_history_rounds=_reasoning_history_rounds or 15,
+                        action_frames_before_current=len(_direct.frames),
+                        action_window_frames=_action_window_frames or 120)
+        return _snapshot_reasoning_context(
+            allow_images=bool(body.get("include_reasoning_context_images", False)))
+
     if _control.summary()["paused"]:
-        return _simple_completion(IDLE, stream, cid, model_name)
+        def paused_context():
+            with _inference_lock:
+                return simple_context()
+
+        context = await asyncio.to_thread(paused_context) if want_context else None
+        return _simple_completion(IDLE, stream, cid, model_name, context)
 
     if not _request_slot_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Model inference slot is busy")
@@ -2132,11 +2153,11 @@ async def chat_completions(request: Request):
                 if _direct.last_error is None:
                     _control.acknowledge_turn(token)
                     _observe(user, reply, system)
-                return reply
+                return reply, simple_context() if want_context else None
 
         try:
-            reply = await asyncio.to_thread(direct_turn)
-            return _simple_completion(reply, stream, cid, model_name)
+            reply, context = await asyncio.to_thread(direct_turn)
+            return _simple_completion(reply, stream, cid, model_name, context)
         finally:
             _request_slot_lock.release()
 
