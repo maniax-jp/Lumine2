@@ -62,11 +62,12 @@ class AsyncNextGenPlanner:
                       "Choose one concrete next game maneuver.\n"
                       f"Objective: {c.active_instruction or self.context}\n"
                       f"Recent thoughts: {list(self.thoughts)}\nMotion: {c.stuck_detector}")
-            self.future = self.pool.submit(self._run, c.generation, plan["preset"], prompt, list(self.frames))
+            self.future = self.pool.submit(self._run, c.generation, c.settings(), prompt, list(self.frames))
 
-    def _run(self, generation, preset, prompt, frames):
+    def _run(self, generation, settings, prompt, frames):
+        started = time.monotonic()
         try:
-            obj = presets.json_object(presets.complete(presets.build_payload(preset, prompt, frames)))
+            obj = presets.json_object(settings.request(prompt, frames))
             result = {key: obj.get(key, "").strip()[:1024]
                       for key in ("subgoal", "hud_notes", "unstuck_hint")}
             if not result["subgoal"] or any("<|" in value for value in result.values()):
@@ -79,8 +80,10 @@ class AsyncNextGenPlanner:
         with c.lock:
             c.planner["running"] = False
             if c.generation == generation:
-                c.planner.update(result)
+                c.planner.update(result, last_latency_ms=(time.monotonic() - started) * 1000)
                 if not result["last_error"]:
+                    c.planner["subgoal_version"] += 1
+                    c.planner["last_updated_at"] = time.time()
                     c.pending_plan = True
             if self.pending:
                 self.trigger()

@@ -8,6 +8,7 @@ from .presets import json_object
 IDLE = ACTION_START + "0 0 0" + ACTION_SEP * 6 + ACTION_END
 _KEYS = {v.casefold(): k for k, v in FORMAT_MAPPING.items()}
 _KEYS.update({k.casefold(): k for k in FORMAT_MAPPING})
+_KEYS.update({"esc": "Esc", "escape": "Esc", "return": "Enter", "spacebar": "Space"})
 
 
 def _keys(names):

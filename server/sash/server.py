@@ -43,6 +43,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 
 from sash.protocol.reasoning_history import ReasoningHistory, check_thought_format
 from sash.protocol.action_validation import validate_action_reply
@@ -69,7 +70,7 @@ from sash.control import ControlPlane, install_routes, checked_text, checked_boo
 from sash.nextgen.action_bridge import IDLE
 from sash.nextgen.direct_engine import DirectEngine
 from sash.nextgen.planner import AsyncNextGenPlanner
-from sash.nextgen.presets import model_id
+from sash.nextgen.presets import CONTEXT_LENGTH
 
 _backend = config.get_str("ENGINE_BACKEND")
 _control = ControlPlane(config.get_str("NEXTGEN_PRESET"), config.get_bool("PLANNER_ENABLED"),
@@ -1976,7 +1977,28 @@ def _stream_chat_sync(
 # ── FastAPI app ────────────────────────────────────────────────────────────────
 
 app = FastAPI()
-install_routes(app, _control, _planner)
+
+
+@contextmanager
+def _reset_session(source="control_instruction"):
+    if not _request_slot_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Model inference slot is busy")
+    try:
+        with _inference_lock:
+            _planner.reset()
+            if _direct:
+                _direct.frames.clear()
+                _direct.last_parse_error = None
+            else:
+                _drain_pending_context_compact_locked()
+                _do_reset(source=source)
+                _refresh_tp2_health_cache_locked()
+            yield
+    finally:
+        _request_slot_lock.release()
+
+
+install_routes(app, _control, _planner, _reset_session)
 
 
 def _simple_completion(reply, stream, cid, model):
@@ -2055,7 +2077,8 @@ async def chat_completions(request: Request):
     if output_cap > 0:
         max_tokens = min(max_tokens, output_cap)
     stream     = bool(body.get("stream", False))
-    model_name = model_id(_direct.preset) if _direct else os.path.basename(MODEL_PATH)
+    settings = _control.settings() if _direct else None
+    model_name = settings.model_name if _direct else os.path.basename(MODEL_PATH)
     cid        = f"chatcmpl-{uuid.uuid4().hex}"
 
     if _control.summary()["paused"]:
@@ -2082,7 +2105,7 @@ async def chat_completions(request: Request):
                 with _control.lock:
                     user, think = prepare_user()
                     objective = _control.active_instruction
-                reply = _direct.turn(system, user, objective, think, action_only, max_tokens)
+                reply = _direct.turn(system, user, objective, think, action_only, max_tokens, settings=settings)
                 _planner.observe(user, reply, system)
                 return reply
 
@@ -2345,32 +2368,25 @@ async def chat_completions(request: Request):
 
 @app.post("/reset")
 async def reset():
-    if not _request_slot_lock.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Model inference slot is busy")
+    def run():
+        with _reset_session("api"):
+            return {"status": "ok", "kv_seq": 0, "cached_turns": 0}
 
-    def _run_reset_locked():
-        with _inference_lock:
-            _planner.reset()
-            if _direct:
-                _direct.frames.clear()
-                return
-            _drain_pending_context_compact_locked()
-            _do_reset(source="api")
-            _refresh_tp2_health_cache_locked()
-
-    try:
-        await asyncio.to_thread(_run_reset_locked)
-    finally:
-        if _request_slot_lock.locked():
-            _request_slot_lock.release()
-    return {"status": "ok", "kv_seq": 0, "cached_turns": 0}
+    return await asyncio.to_thread(run)
 
 
 @app.get("/health")
 async def health():
+    with _control.lock:
+        summary = _control.summary()
+        settings = _control.settings()
+    fields = dict(control_plane=True, engine_backend=_backend, control=summary, **summary)
     if _direct:
-        return dict(status="ok", engine=_backend, engine_backend=_backend, model=model_id(_direct.preset),
-                    busy=_request_slot_lock.locked(), control=_control.summary(), kv_seq=0,
+        return dict(status="ok", engine=_backend, **fields, model=settings.model_name,
+                    busy=_request_slot_lock.locked(), kv_seq=0, last_parse_error=_direct.last_parse_error,
+                    force_thinking_steps=_force_thinking_steps, action_window_frames=_action_window_frames,
+                    reasoning_history_rounds=_reasoning_history_rounds,
+                    max_len=CONTEXT_LENGTH.get(settings.preset, _kv_window),
                     cached_turns=len(_direct.frames), reasoning=_reasoning, action_only_supported=True,
                     action_only_streaming_supported=True, action_only_protocol_version=ACTION_ONLY_PROTOCOL_VERSION)
     lock = _inference_lock
@@ -2420,8 +2436,7 @@ async def health():
         return {
             "status":        "ok",
             "engine":        ENGINE,
-            "engine_backend": _backend,
-            "control": _control.summary(),
+            **fields,
             "busy":          busy,
             "action_only_supported": True,
             "action_only_protocol_version": ACTION_ONLY_PROTOCOL_VERSION,

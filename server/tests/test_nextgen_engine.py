@@ -48,6 +48,9 @@ class EngineTests(unittest.TestCase):
         reply = bridge.convert('```json\n{"dx":99999,"wheel":-500,"slices":[["w"],["1"]]}\n```')
         self.assertIn("10000 0 -120", reply)
         self.assertEqual([a[1] for a in parse_output(reply)[1]], [["w"], ["1"], [], [], [], []])
+        aliases = [*str(1234567890), "escape", "esc", "return", "spacebar"]
+        self.assertEqual(bridge.convert(dict(keys=aliases)).count(
+            "One Two Three Four Five Six Seven Eight Nine Zero Esc Enter Space"), 6)
         self.assertEqual(bridge.convert(IDLE), IDLE)
         with self.assertRaises(ValueError):
             bridge.convert(IDLE + IDLE)
@@ -84,12 +87,40 @@ class EngineTests(unittest.TestCase):
         worker = AsyncNextGenPlanner(c)
         self.addCleanup(worker.pool.shutdown)
         gate = threading.Event()
-        with patch.object(presets, "complete", side_effect=lambda _: gate.wait(2) and {"subgoal": "old"}):
+        with patch.object(presets, "complete", side_effect=lambda _, **kwargs: gate.wait(2) and {"subgoal": "old"}):
             worker.observe(dict(content=[dict(type="image_url", image_url="f")]), IDLE)
+            self.assertTrue(c.snapshot()["planner"]["inflight"])
             c.update("new")
             gate.set()
             worker.future.result(timeout=3)
             self.assertFalse(c.summary()["planner_subgoal"])
+
+    def test_shared_runtime_overrides(self):
+        server = direct_server()
+        self.addCleanup(server._planner.pool.shutdown)
+        client = TestClient(server.app)
+        endpoint = "/v1/control/planner"
+        options = dict(preset="muse_glimmer_1_5", model="custom", api_url="https://example.org/v1",
+                       api_key="private", reasoning_strength="high", interval_steps=10)
+        client.post(endpoint, json=options).raise_for_status()
+        user = dict(role="user", content=[dict(type="image_url", image_url=frame())])
+        with patch.object(presets, "complete", side_effect=[IDLE, {"subgoal": "a"}, {"subgoal": "b"}]) as send:
+            client.post("/v1/chat/completions", json=dict(messages=[user])).raise_for_status()
+            for version in (1, 2):
+                client.post(endpoint, json=dict(enabled=True, trigger_now=True)).raise_for_status()
+                server._planner.future.result(timeout=3)
+                plan = client.get(endpoint).json()
+                self.assertEqual(plan["subgoal_version"], version)
+                self.assertIsInstance(plan["last_updated_at"], float)
+                self.assertGreaterEqual(plan["last_latency_ms"], 0)
+                self.assertFalse(plan["inflight"])
+            self.assertEqual(send.call_count, 3)
+            for call in send.call_args_list:
+                self.assertEqual(call.kwargs, dict(api_url=options["api_url"], api_key="private"))
+                self.assertEqual(call.args[0]["model"], "custom")
+                self.assertEqual(call.args[0]["chat_template_kwargs"]["reasoning_strength"], "high")
+        client.post(endpoint, json=dict(api_key=None)).raise_for_status()
+        self.assertIsNone(server._control.settings().api_key)
 
     def test_direct(self):
         server = direct_server()
@@ -105,5 +136,6 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(len(server._direct.frames), 2)
             self.assertEqual(chat().json()["choices"][0]["message"]["content"], IDLE)
             self.assertEqual(send.call_count, 5)
+            self.assertEqual(client.get("/health").json()["last_parse_error"], "JSONDecodeError")
             self.assertEqual(client.post("/reset").status_code, 200)
             self.assertFalse(server._direct.frames)
