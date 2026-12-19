@@ -56,9 +56,25 @@ MODEL, CONTEXT, SAMPLING, MTP, ACTION, SERVER, HARDWARE, PARALLEL, DEBUG = (
 
 SETTINGS: tuple[Setting, ...] = (
     # ── model ────────────────────────────────────────────────────────────────
+    _s("ENGINE_BACKEND", "str", "sash", MODEL, "Motor backend. Hybrid enables the planner.",
+       "执行后端。混合模式自动启用规划器。", choices=("sash", "hybrid", "nextgen_vlm")),
+    _s("NEXTGEN_PRESET", "str", "qwen4", MODEL, "Multimodal request format.",
+       "多模态请求格式。", choices=("qwen4", "muse_glimmer_1_5", "generic_vlm")),
+    _s("NEXTGEN_API_URL", "str", "http://127.0.0.1:8080/v1/chat/completions", MODEL,
+       "OpenAI-compatible chat completions endpoint.", "兼容 OpenAI 的聊天补全接口地址。"),
+    _s("NEXTGEN_MODEL", "str", None, MODEL, "Override the preset model ID.", "覆盖预设模型名称。"),
+    _s("CONTROL_API_KEY", "str", None, MODEL, "Optional bearer token required for control API writes.",
+       "设置后，控制 API 写入请求必须携带此 Bearer 令牌。"),
+    _s("NEXTGEN_API_KEY", "str", None, MODEL, "Optional bearer token.", "可选的访问令牌。"),
+    _s("NEXTGEN_REASONING_STRENGTH", "str", "medium", MODEL, "MuseGlimmer reasoning strength.",
+       "MuseGlimmer 推理强度。", choices=("low", "medium", "high", "xhigh")),
+    _s("PLANNER_ENABLED", "bool", "0", MODEL, "Enable asynchronous planning with SASH.",
+       "为 SASH 启用异步规划。"),
+    _s("PLANNER_INTERVAL_STEPS", "int", "15", MODEL, "Turns between periodic plans (positive).",
+       "周期性规划的回合间隔（正整数）。"),
     _s("MODEL_PATH", "path", None, MODEL,
-       "Local checkpoint directory (config.json, safetensors, tokenizer). Required to serve.",
-       "本地模型检查点目录，包含 config.json、safetensors 权重和分词器。启动服务时必须提供。"),
+       "Local checkpoint directory (config.json, safetensors, tokenizer). Required for sash and hybrid.",
+       "本地模型检查点目录，包含 config.json、safetensors 权重和分词器。sash 和 hybrid 模式必须提供。"),
     _s("MAX_LEN", "int", "131072", MODEL, "KV cache capacity in tokens.",
        "KV 缓存容量，以 token 数计。"),
     _s("TRAIN_LEN", "int", "131072", MODEL,
@@ -339,6 +355,10 @@ def recommended_backend() -> str:
 def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:
     """Write the default of every unset setting into the environment, then validate."""
     env = os.environ if environ is None else environ
+    if env.get("ENGINE_BACKEND") == "hybrid":
+        env["PLANNER_ENABLED"] = "1"
+    if env.get("ENGINE_BACKEND") == "nextgen_vlm":
+        env.setdefault("ATTENTION_BACKEND", "portable")
     if not env.get("ATTENTION_BACKEND"):
         env["ATTENTION_BACKEND"] = recommended_backend()
     # Turning a feature off also turns off what depends on it, unless set explicitly.
@@ -352,11 +372,14 @@ def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:
         if setting.default is not None:
             env.setdefault(setting.name, setting.default)
     validate(env)
+    if get_int("PLANNER_INTERVAL_STEPS", environ=env) < 1:
+        raise ValueError("PLANNER_INTERVAL_STEPS must be positive")
 
 
 def snapshot(environ=None) -> dict[str, str | None]:
     """Effective value of every setting, for the startup log record."""
-    return {setting.name: _raw(setting.name, environ) for setting in SETTINGS}
+    return {setting.name: None if setting.name in {"CONTROL_API_KEY", "NEXTGEN_API_KEY", "NEXTGEN_API_URL"}
+            else _raw(setting.name, environ) for setting in SETTINGS}
 
 
 # ── documentation ────────────────────────────────────────────────────────────

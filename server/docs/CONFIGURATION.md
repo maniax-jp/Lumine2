@@ -83,10 +83,64 @@ Checkpoint location, KV cache capacity and the context length used during fine-t
   </thead>
   <tbody>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ENGINE_<wbr>BACKEND</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">sash</code> | <code style="white-space: normal; overflow-wrap: anywhere;">hybrid</code> | <code style="white-space: normal; overflow-wrap: anywhere;">nextgen_<wbr>vlm</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">sash</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Motor backend. Hybrid enables the planner.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>PRESET</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">qwen4</code> | <code style="white-space: normal; overflow-wrap: anywhere;">muse_<wbr>glimmer_<wbr>1_<wbr>5</code> | <code style="white-space: normal; overflow-wrap: anywhere;">generic_<wbr>vlm</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">qwen4</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Multimodal request format.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>API_<wbr>URL</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">http:/<wbr>/<wbr>127.0.0.1:8080/<wbr>v1/<wbr>chat/<wbr>completions</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">OpenAI-compatible chat completions endpoint.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>MODEL</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Override the preset model ID.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">CONTROL_<wbr>API_<wbr>KEY</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Optional bearer token required for control API writes.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>API_<wbr>KEY</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Optional bearer token.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>REASONING_<wbr>STRENGTH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">low</code> | <code style="white-space: normal; overflow-wrap: anywhere;">medium</code> | <code style="white-space: normal; overflow-wrap: anywhere;">high</code> | <code style="white-space: normal; overflow-wrap: anywhere;">xhigh</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">medium</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">MuseGlimmer reasoning strength.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PLANNER_<wbr>ENABLED</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Enable asynchronous planning with SASH.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PLANNER_<wbr>INTERVAL_<wbr>STEPS</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">15</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Turns between periodic plans (positive).</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MODEL_<wbr>PATH</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Local checkpoint directory (config.json, safetensors, tokenizer). Required to serve.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Local checkpoint directory (config.json, safetensors, tokenizer). Required for sash and hybrid.</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MAX_<wbr>LEN</code></td>

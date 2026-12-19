@@ -124,3 +124,27 @@ A changed system prompt, `POST /reset`, or 10 seconds of inactivity by default s
 For the rank serving the HTTP API (`tp_rank`), `/health` and the startup log report `gpu` (name), `gpu_device_index` (process-local CUDA or HIP index), `gpu_uuid`, and `gpu_pci_address` (PCI domain, bus and slot). The UUID and PCI address can be `null` when the runtime does not provide them.
 
 </details>
+
+## 4. Change objectives during play
+
+Keep sending the original system prompt. The server inserts the latest pending update into the next user turn, alongside the image. Multiple updates before a turn supersede one another. The history retains the last 50 updates.
+
+| Method and path | Request and result |
+|---|---|
+| `GET /v1/control/state` | Current instruction, version, source, timestamp, pending directive, thought flag, pause state, history, planner and stuck detector |
+| `POST /v1/control/instruction` | Send `{"instruction":"左の扉を開けて","source":"hud","force_next_thought":true}`. Only the instruction is required. Returns updated state and triggers an enabled planner. |
+| `POST /v1/control/pause` | Returns updated state. Subsequent JSON and SSE turns return six idle slices without advancing history. |
+| `POST /v1/control/resume` | Returns updated state and allows inference again. The local idle timeout still applies. |
+| `GET /v1/control/planner` | Planner settings, running status, last error, active subgoal, HUD notes and unstuck hint |
+| `POST /v1/control/planner` | Send any subset of `{"enabled":true,"preset":"qwen4","interval_steps":15,"trigger_now":true}`. Returns updated planner state. An enabled planner waits for a frame if necessary. |
+
+JSON completions and `GET /health` include a `control` object with `instruction_version`, `paused`, `active_instruction` and `planner_subgoal`. For a single reasoning turn, chat also accepts `"directive":"check the map"` and `"force_thinking":true`. Action-only turns ignore these two fields. Reset clears visual memory and planner results and queues the active objective again.
+
+## 5. Use a multimodal backend
+
+Set `NEXTGEN_API_URL` to the full OpenAI-compatible chat completions URL. The default is `http://127.0.0.1:8080/v1/chat/completions`. Configure `NEXTGEN_API_KEY` through the environment if required. Use a trusted endpoint because it receives game frames and instructions. Restrict access to the control routes to trusted operators.
+
+- **Hybrid** keeps local SASH inference and requires `MODEL_PATH`. Set `ENGINE_BACKEND=hybrid` or use `ENGINE_BACKEND=sash PLANNER_ENABLED=1`. The planner uses up to six frames and recent thoughts every 15 turns by default, on stagnation, or on demand. The next turn receives the completed subgoal.
+- **Direct** runs with `ENGINE_BACKEND=nextgen_vlm python -m sash.server` without local weights. Each turn sends up to six frames. Invalid output gets one retry before an idle action. SSE buffers the validated result. Usage counters are zero in direct and paused replies.
+
+Choose `NEXTGEN_PRESET=qwen4` for Qwen4 (default `Qwen/Qwen4-35B-A3B-FP8`), `muse_glimmer_1_5` for MuseGlimmer 1.5 (default `meta-models/Muse-Glimmer-1.5-30B`), or `generic_vlm` for standard chat fields. Override the served model ID with `NEXTGEN_MODEL`. MuseGlimmer receives a relative time before each frame and accepts `NEXTGEN_REASONING_STRENGTH` values `low`, `medium`, `high` and `xhigh`.

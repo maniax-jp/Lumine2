@@ -83,10 +83,64 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
   </thead>
   <tbody>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ENGINE_<wbr>BACKEND</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">sash</code> | <code style="white-space: normal; overflow-wrap: anywhere;">hybrid</code> | <code style="white-space: normal; overflow-wrap: anywhere;">nextgen_<wbr>vlm</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">sash</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">执行后端。混合模式自动启用规划器。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>PRESET</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">qwen4</code> | <code style="white-space: normal; overflow-wrap: anywhere;">muse_<wbr>glimmer_<wbr>1_<wbr>5</code> | <code style="white-space: normal; overflow-wrap: anywhere;">generic_<wbr>vlm</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">qwen4</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">多模态请求格式。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>API_<wbr>URL</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">http:/<wbr>/<wbr>127.0.0.1:8080/<wbr>v1/<wbr>chat/<wbr>completions</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">兼容 OpenAI 的聊天补全接口地址。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>MODEL</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">覆盖预设模型名称。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">CONTROL_<wbr>API_<wbr>KEY</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">设置后，控制 API 写入请求必须携带此 Bearer 令牌。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>API_<wbr>KEY</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">可选的访问令牌。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>REASONING_<wbr>STRENGTH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">low</code> | <code style="white-space: normal; overflow-wrap: anywhere;">medium</code> | <code style="white-space: normal; overflow-wrap: anywhere;">high</code> | <code style="white-space: normal; overflow-wrap: anywhere;">xhigh</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">medium</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">MuseGlimmer 推理强度。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PLANNER_<wbr>ENABLED</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">为 SASH 启用异步规划。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PLANNER_<wbr>INTERVAL_<wbr>STEPS</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">15</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">周期性规划的回合间隔（正整数）。</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MODEL_<wbr>PATH</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">本地模型检查点目录，包含 config.json、safetensors 权重和分词器。启动服务时必须提供。</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">本地模型检查点目录，包含 config.json、safetensors 权重和分词器。sash 和 hybrid 模式必须提供。</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">MAX_<wbr>LEN</code></td>

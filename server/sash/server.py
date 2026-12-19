@@ -22,6 +22,8 @@ Usage:
   MODEL_PATH=... python -m sash.server [--host 0.0.0.0] [--port 8000] [--log-file server.jsonl]
 """
 
+from __future__ import annotations
+
 from sash import config
 config.apply_defaults()
 
@@ -41,6 +43,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 
 from sash.protocol.reasoning_history import ReasoningHistory, check_thought_format
 from sash.protocol.action_validation import validate_action_reply
@@ -63,20 +66,33 @@ from sash.special_tokens import (
     THOUGHT_START_ID,
 )
 
-import numpy as np
-import torch
-from PIL import Image
-from transformers import AutoProcessor
+from sash.control import ControlPlane, install_routes, checked_text, checked_bool
+from sash.nextgen.action_bridge import IDLE
+from sash.nextgen.direct_engine import DirectEngine
+from sash.nextgen.planner import AsyncNextGenPlanner
+from sash.nextgen.presets import CONTEXT_LENGTH
 
-from sash import ENGINE, engine
-from sash.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
-from sash.vision_preprocess import (
-    HAS_TORCHVISION_JPEG,
-    decode_and_resize_cpu,
-    preprocess_image,
-)
-from sash.kernels import triton_jit_guard
-triton_jit_guard.install_hooks()
+_backend = config.get_str("ENGINE_BACKEND")
+_control = ControlPlane(config.get_str("NEXTGEN_PRESET"), config.get_bool("PLANNER_ENABLED"),
+                        config.get_int("PLANNER_INTERVAL_STEPS"))
+_planner = AsyncNextGenPlanner(_control)
+_direct = DirectEngine(config.get_str("NEXTGEN_PRESET")) if _backend == "nextgen_vlm" else None
+
+if _direct is None:
+    import numpy as np
+    import torch
+    from PIL import Image
+    from transformers import AutoProcessor
+
+    from sash import ENGINE, engine
+    from sash.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
+    from sash.vision_preprocess import (
+        HAS_TORCHVISION_JPEG,
+        decode_and_resize_cpu,
+        preprocess_image,
+    )
+    from sash.kernels import triton_jit_guard
+    triton_jit_guard.install_hooks()
 
 try:
     from fastapi import FastAPI, HTTPException, Request
@@ -312,7 +328,7 @@ class SessionState:
         # total_turns / last_request_ts intentionally NOT reset
 
 
-_state          = SessionState()
+_state          = SessionState() if _direct is None else None
 _idle_secs      = 10.0     # overwritten by --idle-reset-secs at startup
 _kv_window      = 32768    # overwritten by --kv-window at startup
 _stateless      = False    # overwritten by --stateless at startup; reset before every request
@@ -498,7 +514,7 @@ def _check_idle_reset():
     has_context = _state.turn_kv_counts or (
         _reasoning and _state.reasoning_context is not None
     )
-    if _idle_secs > 0 and has_context and _state.last_request_ts > 0:
+    if _idle_secs > 0 and has_context and getattr(_state, "last_request_ts", 0) > 0:
         if time.time() - _state.last_request_ts > _idle_secs:
             _do_reset(source="idle_timeout")
             return True
@@ -534,6 +550,22 @@ def _do_reset(source: str = "api"):
         _state.pending_compact_fn = None
     else:
         _state.reset()
+        _planner.reset()
+
+
+def _system_changed(system):
+    has_context = _state.turn_kv_counts or (_reasoning and _state.reasoning_context is not None)
+    return has_context and system != getattr(_state, "system_prompt", None)
+
+
+def _prepare_session(messages):
+    """Resolve session boundaries before staging the current directive."""
+    system = messages[0]["content"] if messages[0]["role"] == "system" else None
+    if _check_idle_reset():
+        messages[:] = _cold_messages(messages)
+    elif _system_changed(system):
+        _do_reset(source="system_prompt_changed")
+        messages[:] = _cold_messages(messages)
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -1367,10 +1399,7 @@ def _prepare_chat(messages: list[dict], streaming: bool = False) -> tuple:
     # which changes that prefix.  Reusing the old KV in that case would make
     # the server silently keep using the stale instruction, so cold-start from
     # the new system prompt and the request's latest image instead.
-    has_context = _state.turn_kv_counts or (
-        _reasoning and _state.reasoning_context is not None
-    )
-    if has_context and system != _state.system_prompt:
+    if _system_changed(system):
         _emit({
             "event":    "fallback_reset",
             "n_history": n_history_turns,
@@ -1697,10 +1726,17 @@ def _record_history(user_message: dict, reply: str) -> None:
         else:
             _state.pending_reasoning_turn = None
         _state.history = context.messages
-        return
-    _state.history.append(copy.deepcopy(user_message))
-    _state.history.append({"role": "assistant",
-                           "content": reply.removesuffix("<|im_end|>")})
+    else:
+        _state.history.append(copy.deepcopy(user_message))
+        _state.history.append({"role": "assistant", "content": reply.removesuffix("<|im_end|>")})
+    _observe(user_message, reply, getattr(_state, "system_prompt", ""))
+
+
+def _observe(user, reply, system):
+    try:
+        _planner.observe(user, reply, system)
+    except Exception:
+        logging.exception("Planner observation failed")
 
 
 def _reasoning_messages(messages: list[dict]) -> list[dict]:
@@ -1801,7 +1837,6 @@ def _snapshot_reasoning_context(allow_images: bool | None = None) -> dict:
 
 def _handle_chat(messages: list[dict], max_tokens: int, parse_ms: float = 0.0, action_only: bool = False) -> tuple[str, dict]:
     """Returns (reply, log_extras) — log_extras is merged into the request event."""
-    _check_idle_reset()
     if _stateless:
         _do_reset(source="stateless")
     if _reasoning:
@@ -1833,7 +1868,7 @@ def _run_turn(messages: list[dict], max_tokens: int, parse_ms: float, action_onl
                           if getattr(_state, "_include_reasoning_context", False)
                           and _reasoning else None)
     prepare_ms = (time.perf_counter() - t_prep) * 1000
-    force_thinking = False if action_only else _should_force_thinking()
+    force_thinking = False if action_only else (getattr(_state, "live_force", False) or _should_force_thinking())
     if action_only:
         reply, net_kv, timing = _prefill_and_decode(
             prefill_msgs, images, max_tokens, image_wh,
@@ -1912,6 +1947,7 @@ def _stream_chat_sync(
     predecoded: dict | None = None,
     release_slot: bool = False,
     action_only: bool = False,
+    prepare_user=None,
 ):
     """Sync generator yielding SSE bytes. FastAPI runs this in a thread pool.
 
@@ -1930,13 +1966,19 @@ def _stream_chat_sync(
             _drain_pending_context_compact_locked()
             _predecoded_tls.entry = predecoded
             try:
+                if prepare_user is not None:
+                    _prepare_session(messages)
                 if action_only:
                     try:
                         validate_clean_history(_state.history)
                     except ActionOnlyViolation as exc:
                         raise HTTPException(status_code=409, detail=str(exc)) from exc
+                token = None
+                if prepare_user is not None:
+                    messages[-1], _, token = prepare_user()
                 yield from _stream_checked_reasoning(messages, max_tokens, base, parse_ms,
                                                      action_only=action_only)
+                _control.acknowledge_turn(token)
             except HTTPException as exc:
                 yield _sse({"error": {"message": exc.detail, "code": exc.status_code}})
                 yield b"data: [DONE]\n\n"
@@ -1947,6 +1989,7 @@ def _stream_chat_sync(
                 yield b"data: [DONE]\n\n"
             finally:
                 _predecoded_tls.entry = None
+                _state.live_force = False
                 _executor.set_action_only(False)
     finally:
         if release_slot and _request_slot_lock.locked():
@@ -1956,6 +1999,43 @@ def _stream_chat_sync(
 # ── FastAPI app ────────────────────────────────────────────────────────────────
 
 app = FastAPI()
+
+
+@contextmanager
+def _reset_session(source="control_instruction"):
+    if not _request_slot_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Model inference slot is busy")
+    try:
+        with _inference_lock:
+            if _direct:
+                _planner.reset()
+                _direct.last_error = None
+                _direct.frames.clear()
+                _direct.last_parse_error = None
+            else:
+                _drain_pending_context_compact_locked()
+                _do_reset(source=source)
+                _refresh_tp2_health_cache_locked()
+            yield
+    finally:
+        _request_slot_lock.release()
+
+
+install_routes(app, _control, _planner, _reset_session)
+
+
+def _simple_completion(reply, stream, cid, model):
+    base = dict(id=cid, created=int(time.time()), model=model, control=_control.summary())
+    usage = dict(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    message = dict(role="assistant", content=reply)
+    if not stream:
+        return dict(**base, object="chat.completion", usage=usage,
+                    choices=[dict(index=0, message=message, finish_reason="stop")])
+    base["object"] = "chat.completion.chunk"
+    first = dict(**base, choices=[dict(index=0, delta=message, finish_reason=None)])
+    last = dict(**base, usage=usage, choices=[dict(index=0, delta={}, finish_reason="stop")])
+    return StreamingResponse(iter([f"data: {json.dumps(first)}\n\n", f"data: {json.dumps(last)}\n\n",
+                                   "data: [DONE]\n\n"]), media_type="text/event-stream")
 
 
 @app.post("/v1/chat/completions")
@@ -1981,6 +2061,18 @@ async def chat_completions(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     client_msgs = body.get("messages", [])
+    if (not isinstance(client_msgs, list) or not client_msgs
+            or not all(isinstance(m, dict) and "role" in m for m in client_msgs)
+            or client_msgs[-1]["role"] != "user"):
+        raise HTTPException(400, "Expected a final user message")
+    content = client_msgs[-1].get("content")
+    if not isinstance(content, str) and not (isinstance(content, list) and all(
+            isinstance(part, dict) and isinstance(part.get("text", ""), str) for part in content)):
+        raise HTTPException(400, "Invalid user content")
+    force = not action_only and checked_bool(body.get("force_thinking", False))
+    directive = ""
+    if not action_only and "directive" in body:
+        directive = checked_text(body["directive"], "directive")
     sys_end     = 1 if (client_msgs and client_msgs[0]["role"] == "system") else 0
     sys_msgs    = client_msgs[:sys_end]
     cur_user    = client_msgs[-1] if client_msgs else {}
@@ -2008,11 +2100,45 @@ async def chat_completions(request: Request):
     if output_cap > 0:
         max_tokens = min(max_tokens, output_cap)
     stream     = bool(body.get("stream", False))
-    model_name = os.path.basename(MODEL_PATH)
+    settings = _control.settings() if _direct else None
+    model_name = settings.model_name if _direct else os.path.basename(MODEL_PATH)
     cid        = f"chatcmpl-{uuid.uuid4().hex}"
+
+    if _control.summary()["paused"]:
+        return _simple_completion(IDLE, stream, cid, model_name)
 
     if not _request_slot_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Model inference slot is busy")
+
+    system = sys_msgs[0].get("content", "") if sys_msgs else ""
+    predecoded = None
+
+    def prepare_user():
+        user, think, token = _control.stage_turn_directive(cur_user, directive, force, action_only)
+        if not _direct:
+            _state.live_force = think
+            if predecoded is not None and user is not cur_user:
+                # Only text changed, so the already decoded image still matches.
+                predecoded["source_content"] = user["content"]
+        return user, think, token
+
+    if _direct:
+        def direct_turn():
+            with _inference_lock:
+                with _control.lock:
+                    user, think, token = prepare_user()
+                    objective = _control.active_instruction
+                reply = _direct.turn(system, user, objective, think, action_only, max_tokens, settings=settings)
+                if _direct.last_error is None:
+                    _control.acknowledge_turn(token)
+                    _observe(user, reply, system)
+                return reply
+
+        try:
+            reply = await asyncio.to_thread(direct_turn)
+            return _simple_completion(reply, stream, cid, model_name)
+        finally:
+            _request_slot_lock.release()
 
     if stream:
         try:
@@ -2022,7 +2148,7 @@ async def chat_completions(request: Request):
                 with _inference_lock:
                     _drain_pending_context_compact_locked()
                     # Shallow list copy on server-owned history avoids deep-copying prior base64 turns.
-                    return sys_msgs + list(_state.history) + [copy.deepcopy(cur_user)]
+                    return sys_msgs + list(_state.history) + [cur_user]
 
             messages = await asyncio.to_thread(_prepare_stream_messages)
             async def _stream_chat_async():
@@ -2031,7 +2157,7 @@ async def chat_completions(request: Request):
                         lambda: list(_stream_chat_sync(
                             messages, max_tokens, cid, model_name,
                             parse_ms=parse_ms, predecoded=predecoded, release_slot=False,
-                            action_only=action_only,
+                            action_only=action_only, prepare_user=prepare_user,
                         ))
                     )
                     for chunk in chunks:
@@ -2059,6 +2185,8 @@ async def chat_completions(request: Request):
             bg_task_local = None
             with _inference_lock:
                 _drain_pending_context_compact_locked()
+                messages = sys_msgs + list(_state.history) + [cur_user]
+                _prepare_session(messages)
                 if action_only:
                     try:
                         validate_clean_history(_state.history)
@@ -2066,7 +2194,7 @@ async def chat_completions(request: Request):
                         raise HTTPException(status_code=409, detail=str(exc)) from exc
                 # Shallow list copy on server-owned history avoids deep-copying prior base64 turns;
                 # _tokenise deep-copies only the active prefill messages before template normalization.
-                messages  = sys_msgs + list(_state.history) + [cur_user]
+                messages[-1], _, token = prepare_user()
                 n_history = max(0, sum(1 for m in messages if m["role"] == "user") - 1)
                 try:
                     _predecoded_tls.entry = predecoded
@@ -2080,8 +2208,9 @@ async def chat_completions(request: Request):
                         _predecoded_tls.entry = None
                         _state._include_reasoning_context = False
                         _state._include_reasoning_context_images = False
+                        _state.live_force = False
                         _executor.set_action_only(False)
-                    _record_history(cur_user, reply_local)
+                    _record_history(messages[-1], reply_local)
                     turn_idx = _state.episode_turns
                     # Compaction and MTP trimming run after the response is sent.
                     defer_compact = (
@@ -2207,6 +2336,7 @@ async def chat_completions(request: Request):
                                 _restore_cpu_affinity(prev_affinity)
                         _state.pending_compact_fn = _run_deferred_compact
                         bg_task_local = BackgroundTask(_schedule_context_compact)
+                    _control.acknowledge_turn(token)
                     return reply_local, extras_local, total_ms_local, bg_task_local
                 except HTTPException:
                     raise
@@ -2229,6 +2359,7 @@ async def chat_completions(request: Request):
             _request_slot_lock.release()
 
     response_body = {
+        "control": _control.summary(),
         "id":      cid,
         "object":  "chat.completion",
         "created": int(time.time()),
@@ -2265,25 +2396,28 @@ async def chat_completions(request: Request):
 
 @app.post("/reset")
 async def reset():
-    if not _request_slot_lock.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Model inference slot is busy")
+    def run():
+        with _reset_session("api"):
+            return {"status": "ok", "kv_seq": 0, "cached_turns": 0}
 
-    def _run_reset_locked():
-        with _inference_lock:
-            _drain_pending_context_compact_locked()
-            _do_reset(source="api")
-            _refresh_tp2_health_cache_locked()
-
-    try:
-        await asyncio.to_thread(_run_reset_locked)
-    finally:
-        if _request_slot_lock.locked():
-            _request_slot_lock.release()
-    return {"status": "ok", "kv_seq": 0, "cached_turns": 0}
+    return await asyncio.to_thread(run)
 
 
 @app.get("/health")
 async def health():
+    with _control.lock:
+        summary = _control.summary()
+        settings = _control.settings()
+    fields = dict(control_plane=True, engine_backend=_backend, control=summary, **summary)
+    if _direct:
+        return dict(status="ok", engine=_backend, **fields, model=settings.model_name,
+                    busy=_request_slot_lock.locked(), kv_seq=0,
+                    last_error=_direct.last_error, last_parse_error=_direct.last_parse_error,
+                    force_thinking_steps=_force_thinking_steps, action_window_frames=_action_window_frames,
+                    reasoning_history_rounds=_reasoning_history_rounds,
+                    max_len=CONTEXT_LENGTH.get(settings.preset, _kv_window),
+                    cached_turns=len(_direct.frames), reasoning=_reasoning, action_only_supported=True,
+                    action_only_streaming_supported=True, action_only_protocol_version=ACTION_ONLY_PROTOCOL_VERSION)
     lock = _inference_lock
     slot_busy = _request_slot_lock.locked()
     lock_acquired = False if slot_busy else lock.acquire(blocking=False)
@@ -2331,6 +2465,7 @@ async def health():
         return {
             "status":        "ok",
             "engine":        ENGINE,
+            **fields,
             "busy":          busy,
             "action_only_supported": True,
             "action_only_protocol_version": ACTION_ONLY_PROTOCOL_VERSION,
@@ -2531,6 +2666,9 @@ def main():
     _action_window_frames = args.action_window_frames
 
     _install_log_handlers(args.log_file)
+    if config.get_str("ENGINE_BACKEND") == "nextgen_vlm":
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        return
     init_engine()
 
     _emit({
