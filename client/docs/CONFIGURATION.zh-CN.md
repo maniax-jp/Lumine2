@@ -1,9 +1,9 @@
 <h1 align="center">客户端配置附录</h1>
-<p align="center">连接、游戏配置、命令行与提示词</p>
+<p align="center">连接、游戏配置、命令行、提示词与实时操控</p>
 <p align="center"><a href="CONFIGURATION.md">English</a> · <strong>简体中文</strong></p>
 <p align="center"><a href="../README.zh-CN.md">客户端首页</a> · <a href="INSTALL.zh-CN.md">安装指南</a></p>
 
-[A. 连接](#connection) · [B. 游戏配置](#games) · [C. 命令行](#command-line) · [D. 运行模式](#modes) · [E. 提示词](#prompts)
+[A. 连接](#connection) · [B. 游戏配置](#games) · [C. 命令行](#command-line) · [D. 运行模式](#modes) · [E. 提示词](#prompts) · [F. 实时操控与 Next-Gen 模型](#steering)
 
 <a id="connection"></a>
 
@@ -230,6 +230,46 @@
       <td valign="top" style="overflow-wrap: anywhere;">标准输入关闭后立即停止并松开所有按键。启动客户端的程序可用这种方式在 Windows 和 Linux 上统一停止客户端；该程序退出时客户端也会停止。需要同时指定 <code>--game</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">关闭</td>
     </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--instruction-file PATH</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">监视一个 UTF-8 文本文件；游戏过程中文件内容变化时，将其作为新的任务指令。启动时文件中已有的内容会作为初始指令（除非指定了 <code>--instruction</code>）。见<a href="#steering">实时操控</a></td>
+      <td valign="top" style="overflow-wrap: anywhere;">关闭</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--web-hud</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">游戏过程中提供实时网页操控面板（Live Web Steering HUD）</td>
+      <td valign="top" style="overflow-wrap: anywhere;">关闭</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--hud-host HOST</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">面板监听的地址。面板没有登录验证，除非网络可信，否则请保持默认值</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>127.0.0.1</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--hud-port PORT</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">面板监听的端口</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>8765</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-preset</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">用指定的模型预设启用服务端的 Next-Gen Planner：<code>qwen4</code>、<code>muse_<wbr>glimmer_<wbr>1_<wbr>5</code> 或 <code>generic_<wbr>vlm</code>。在倒计时之前发送一次</td>
+      <td valign="top" style="overflow-wrap: anywhere;">沿用服务端当前的设置</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-api-url URL</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">规划模型的 OpenAI 兼容 chat completions 地址</td>
+      <td valign="top" style="overflow-wrap: anywhere;">服务端该预设的地址</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-model MODEL</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">规划模型名称</td>
+      <td valign="top" style="overflow-wrap: anywhere;">该预设的模型</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-reasoning-strength</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">规划模型的推理强度：<code>low</code>、<code>medium</code>、<code>high</code> 或 <code>xhigh</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">服务端的设置</td>
+    </tr>
   </tbody>
 </table>
 
@@ -283,3 +323,92 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 拼接后只替换占位符：`<instruction>` 替换为任务目标，`<history_rounds>` 替换为服务端返回的 `reasoning_history_rounds`。
 
 **新增与自定义提示词：** 新增游戏时，复制 `prompts/games/` 中已有的文件为 `prompts/games/<game>_cn.txt`（或 `_en.txt`），修改按键与玩法部分即可。推荐使 system prompt 的语言与游戏内使用的语言保持一致。你也可以自由添加或修改任意游戏的 system prompt，例如补充游戏背景知识、机制说明、注意事项或游玩策略，来引导模型行为并进一步提升其能力。
+
+<a id="steering"></a>
+<a id="next-gen"></a>
+
+## F. 实时操控与 Next-Gen 模型
+
+智能体运行期间，可以随时更换任务指令、暂停、恢复以及重新配置规划模型，无需重启客户端。
+
+### 对服务端的要求
+
+支持实时控制面的服务端会在 `/health` 中返回 `"control_plane": true`，并提供 `/v1/control/*` 接口。客户端启动时会打印当前属于哪种情况：
+
+| 服务端 | 新指令的生效方式 | 服务端记忆 |
+|---|---|---|
+| 支持控制面 | `POST /v1/control/instruction`：服务端把新目标注入下一轮 | 保留 |
+| 旧版（没有 `/v1/control/*`） | 客户端用新指令重新生成系统提示词 | 服务端会为变化后的提示词开始新的上下文 |
+
+暂停、恢复和规划模型设置需要控制面。唯一的例外：正在运行的客户端的网页面板，在旧版服务端上也可以暂停该客户端。
+
+### 三种操控方式
+
+| 工具 | 启动方式 | 旧版服务端可用 |
+|---|---|---|
+| 指令文件 | 客户端加 `--instruction-file PATH` | 可用 |
+| 网页面板 | 客户端加 `--web-hud`，或运行 `lumine2-steer hud` | 仅指令和暂停，且仅限 `--web-hud` |
+| `lumine2-steer` | 另开一个终端，或由任意编排程序调用 | 仅 `status` 和 `set --write-file` |
+
+**指令文件。** 客户端每 250 ms 检查一次文件。内容变化时，去掉首尾空白后的文本成为新指令；空文件和内容未变的保存会被忽略。文件必须是 UTF-8，且不超过 4096 个字符。
+
+```powershell
+python run.py --game cyberpunk_2077_cn --instruction-file .\instruction.txt
+# 在另一个终端中，随时执行：
+Set-Content -Encoding utf8 .\instruction.txt "进入右边的商店购买弹药"
+```
+
+**网页面板。** `--web-hud` 在客户端运行期间于 `http://127.0.0.1:8765/` 提供控制面板，显示引擎后端、当前目标、规划模型的子目标和卡住检测状态，并提供暂停/恢复按钮、规划模型预设选择、`reasoning_strength` 选择和指令输入框：按 `Ctrl+Enter` 发送，点击下方的历史标签可再次发送之前的指令。界面标签为日文和英文。页面只使用 Python 标准库，并且只与客户端通信，由客户端转发给模型服务端。
+
+面板没有登录验证。默认只监听 `127.0.0.1`，此时会拒绝来自其他网页和其他主机名的请求。如果把 `--hud-host` 设为其他地址，任何能访问该地址的人都可以操控智能体。
+
+面板中的预设对应以下规划模型设置：
+
+| 面板预设 | 规划模型设置 |
+|---|---|
+| SASH Only | `enabled: false` |
+| Hybrid: SASH + Qwen4-35B-A3B | `enabled: true`，`preset: qwen4` |
+| Hybrid: SASH + MuseGlimmer 1.5 | `enabled: true`，`preset: muse_glimmer_1_5` |
+| Direct VLM | `enabled: true`，`preset: generic_vlm` |
+
+引擎后端本身（`sash`、`hybrid` 或 `nextgen_vlm`）在服务端启动时确定，客户端无法更改。
+
+**`lumine2-steer`。** 随客户端一起安装，`python steer.py` 是同一个程序。服务端地址依次取自 `--server-url`、`MODEL_API_URL`、`MODEL_BASE_URL`、`http://127.0.0.1:8000`；设置了 `MODEL_API_KEY` 时会作为 Bearer 令牌发送。
+
+```powershell
+lumine2-steer status
+lumine2-steer set "进入右边的商店购买弹药"
+lumine2-steer pause
+lumine2-steer resume
+lumine2-steer planner --enable --preset muse_glimmer_1_5 --reasoning-strength high
+```
+
+| 命令 | 选项 | 作用 |
+|---|---|---|
+| `status` | | 引擎后端、指令及其版本、暂停状态、规划模型的预设、模型和子目标、卡住检测 |
+| `set "<指令>"` | `--no-force-thinking`、`--reset-session`、`--source NAME`、`--write-file PATH` | 立即设置指令，支持任意语言。`--write-file` 不调用服务端，而是把文本写入由 `--instruction-file` 监视的文件 |
+| `pause` / `resume` | `resume --force-thinking` | 暂停或恢复智能体 |
+| `planner` | `--enable` / `--disable`、`--preset`、`--model`、`--api-url`、`--interval-steps`、`--reasoning-strength`、`--trigger-now` | 修改规划模型；不带选项时只显示 |
+| `hud` | `--hud-host`、`--hud-port` | 不启动游戏客户端，单独提供网页面板 |
+
+所有命令都接受 `--server-url URL` 和 `--json`（打印服务端的原始回复）。退出码：成功为 `0`，出错为 `1`，服务端没有控制面为 `3`。
+
+### 暂停
+
+暂停时，客户端会执行完当前的动作批次，释放模型按住的所有按键和鼠标按钮，并停止发送画面。屏幕捕获保持打开，恢复后立即用新画面继续。任何工具设置的暂停，客户端都会在下一帧的回复中得知；来自该客户端自己的网页面板时立即生效。
+
+### Next-Gen 模型
+
+Next-Gen Planner 是服务端上的第二个、更大的视觉语言模型，它把高层指令拆成简短的子目标，交给 Lumine2 动作模型执行。模型运行在服务端，客户端只负责选择和配置。
+
+| 预设 | 模型 | 说明 |
+|---|---|---|
+| `qwen4` | `Qwen/Qwen4-35B-A3B-FP8`、`Qwen/Qwen4-35B-A3B`、`qwen4-max` | |
+| `muse_glimmer_1_5` | `meta-models/Muse-Glimmer-1.5-30B`、`meta-models/Muse-Glimmer-30B` | 使用 `reasoning_strength`：`low`、`medium`、`high` 或 `xhigh` |
+| `generic_vlm` | 任意 OpenAI 兼容的视觉语言模型接口 | 需要给出 `--planner-api-url` 和 `--planner-model` |
+
+可以在启动时用 `--planner-*` 参数设置，也可以随时用 `lumine2-steer planner` 或网页面板设置。连接旧版服务端时，`--planner-*` 参数会被忽略并给出警告。
+
+### 日志
+
+每次变化都会在客户端终端打印一行 `[Steering]`，并以 `steering_events` 记录在其后第一个步骤的 JSONL 记录中，包含指令、来源、生效方式和时间。

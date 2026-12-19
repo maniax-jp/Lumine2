@@ -41,6 +41,19 @@ _COMPLETION_PATH = "/chat/completions"
 #   true  -> reasoning: Adaptive Thinking with sparse reasoning history
 #   false -> instant:   actions only, a plain sliding window of frames
 MODES = {True: "reasoning", False: "instant"}
+# Live control plane (/v1/control/*). Servers without it answer 404 or 405.
+CONTROL_TIMEOUT_SECONDS = 10.0
+PLANNER_PRESETS = ("qwen4", "muse_glimmer_1_5", "generic_vlm")
+REASONING_STRENGTHS = ("low", "medium", "high", "xhigh")
+PLANNER_FIELDS = ("enabled", "preset", "model", "api_url", "api_key", "interval_steps",
+                  "reasoning_strength", "trigger_now")
+# /health fields that mirror the control state piggybacked on completions.
+_HEALTH_CONTROL_FIELDS = ("instruction_version", "paused", "active_instruction", "planner_subgoal",
+                          "planner_enabled", "planner_preset")
+
+
+class ControlPlaneUnavailable(RuntimeError):
+    """The server has no /v1/control/* routes (a legacy server)."""
 
 
 def make_model_client(*, endpoint=None):
@@ -79,6 +92,12 @@ class ModelClient:
         self.server_reasoning = None
         self.last_reasoning_context = None
         self.last_request_timing = None
+        # None until /health is read; False for servers without /v1/control/*.
+        self.server_control_plane = None
+        self.engine_backend = None
+        # Latest control state seen: a full /v1/control/* reply, or the short
+        # "control" object attached to a completion. Replaced, never mutated.
+        self.last_control_state = None
 
     def __enter__(self):
         return self
@@ -186,7 +205,90 @@ class ModelClient:
         with config_path.open("a", encoding="utf-8") as fout:
             fout.write(json.dumps(record, ensure_ascii=False) + "\n")
         self.server_reasoning = reasoning
+        self._read_health_control(health)
         return config
+
+    def _read_health_control(self, health):
+        """Record the optional control-plane fields; legacy servers have none."""
+        self.server_control_plane = health.get("control_plane") is True
+        backend = health.get("engine_backend")
+        self.engine_backend = backend if isinstance(backend, str) else None
+        if self.server_control_plane:
+            self.last_control_state = {key: health[key] for key in _HEALTH_CONTROL_FIELDS if key in health}
+
+    def get_health(self):
+        """Return the server's /health object and refresh the control-plane flags."""
+        health_url = self._service_route("/health")
+        try:
+            response = self._request("get", health_url, headers=self._authorization(),
+                                     timeout=min(self.timeout, CONTROL_TIMEOUT_SECONDS))
+            response.raise_for_status()
+            health = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise RuntimeError(f"Cannot read model server health at {health_url}: {exc}") from exc
+        if not isinstance(health, dict):
+            raise RuntimeError("Server /health must return a JSON object")
+        self._read_health_control(health)
+        return health
+
+    def _control(self, method, suffix, payload=None):
+        """Call a /v1/control/* route and return the control state it replies with."""
+        url = self._service_route("/v1/control/" + suffix)
+        kwargs = dict(headers=self._authorization(), timeout=min(self.timeout, CONTROL_TIMEOUT_SECONDS))
+        if method == "post":
+            kwargs["headers"] = {"Content-Type": "application/json", **kwargs["headers"]}
+            kwargs["data"] = orjson.dumps(payload or {})
+        try:
+            response = self._request(method, url, **kwargs)
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Control request to {url} failed: {exc}") from exc
+        status = response.status_code
+        if status in (404, 405):
+            self.server_control_plane = False
+            raise ControlPlaneUnavailable(
+                f"The server has no live control plane ({url} returned HTTP {status}).")
+        if status >= 400:
+            raise RuntimeError(f"Control request to {url} returned HTTP {status}: {response.text[:500]}")
+        try:
+            state = orjson.loads(response.content)
+        except ValueError as exc:
+            raise RuntimeError(f"Control request to {url} returned invalid JSON") from exc
+        if not isinstance(state, dict):
+            raise RuntimeError(f"Control request to {url} must return a JSON object")
+        self.server_control_plane = True
+        backend = state.get("engine_backend")
+        if isinstance(backend, str):
+            self.engine_backend = backend
+        self.last_control_state = state
+        return state
+
+    def get_control_state(self):
+        return self._control("get", "state")
+
+    def update_instruction(self, instruction, *, source="client", force_thinking=True, reset_session=False):
+        """Change the live objective; by default without resetting server memory."""
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError("instruction must be a non-empty string")
+        return self._control("post", "instruction", {
+            "instruction": instruction.strip(), "source": source,
+            "force_thinking": bool(force_thinking), "reset_session": bool(reset_session)})
+
+    def pause_agent(self):
+        return self._control("post", "pause", {})
+
+    def resume_agent(self, *, force_thinking=False):
+        return self._control("post", "resume", {"force_thinking": True} if force_thinking else {})
+
+    def get_planner_config(self):
+        return self._control("get", "planner")
+
+    def update_planner_config(self, **fields):
+        """Partially update the Next-Gen Planner; fields left as None are not sent."""
+        unknown = sorted(set(fields) - set(PLANNER_FIELDS))
+        if unknown:
+            raise TypeError(f"Unknown planner settings: {', '.join(unknown)}")
+        return self._control("post", "planner",
+                             {key: value for key, value in fields.items() if value is not None})
 
     def reset(self) -> None:
         """Call POST /reset on the server to clear KV cache and history."""
@@ -199,7 +301,8 @@ class ModelClient:
             raise RuntimeError(f"Server reset failed: {exc}") from exc
 
 
-    def complete(self, messages: list, model=None, *, observation_index=None) -> str:
+    def complete(self, messages: list, model=None, *, observation_index=None,
+                 directive=None, force_thinking=None) -> str:
         from time import perf_counter, time as wall_time
 
         self.last_reasoning_context = None
@@ -210,6 +313,11 @@ class ModelClient:
             "max_tokens": self.max_tokens,
             "stream": False,
         }
+        # Optional control-plane fields; never sent unless the caller asks.
+        if directive is not None:
+            payload["directive"] = directive
+        if force_thinking is not None:
+            payload["force_thinking"] = bool(force_thinking)
         headers = {"Content-Type": "application/json", **self._authorization()}
         if self.reasoning_history:
             payload["include_reasoning_context"] = True
@@ -276,6 +384,10 @@ class ModelClient:
                 f"Unexpected API response: {json.dumps(body)[:500]}"
             ) from exc
 
+        # Control-plane servers attach their live state to every completion.
+        control = body.get("control") if isinstance(body, dict) else None
+        if isinstance(control, dict):
+            self.last_control_state = control
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
         if not isinstance(content, str) or not content.strip():

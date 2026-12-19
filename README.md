@@ -172,6 +172,40 @@ Switch to the game window during the 5-second countdown. Press **Ctrl+F12** (glo
 
 </details>
 
+<a id="next-gen-live-steering"></a>
+
+## Next-Gen Models & Live Steering
+
+Lumine2 can pair its action model with a larger planning model, and you can redirect the agent at any moment while it plays: no client restart, and the server keeps its memory.
+
+**Next-Gen models.** The server's Next-Gen Planner breaks a high-level instruction into short sub-goals for the Lumine2 action model. It has three presets:
+
+| Preset | Models |
+|---|---|
+| `qwen4` | `Qwen/Qwen4-35B-A3B-FP8`, `Qwen/Qwen4-35B-A3B`, `qwen4-max` |
+| `muse_glimmer_1_5` | `meta-models/Muse-Glimmer-1.5-30B`, `meta-models/Muse-Glimmer-30B`, with `reasoning_strength` of `low`, `medium`, `high` or `xhigh` |
+| `generic_vlm` | Any OpenAI-compatible vision-language endpoint, such as vLLM, SGLang, llama.cpp or a cloud API |
+
+The planning model runs on the server, whose engine backend (`sash`, `hybrid` or `nextgen_vlm`) is chosen at startup. Client selects and configures the planner:
+
+```powershell
+.\.venv\Scripts\python.exe run.py --game "cyberpunk_2077_en" `
+  --planner-preset muse_glimmer_1_5 --planner-reasoning-strength high `
+  --web-hud --instruction-file .\instruction.txt
+```
+
+**Live external steering.** Three tools change the instruction during gameplay:
+
+| Tool | How to use it |
+|---|---|
+| `lumine2-steer` | From another terminal or an orchestrator: `lumine2-steer set "右の建物に入ってアイテムを回収して"`, `lumine2-steer pause`, `lumine2-steer resume`, `lumine2-steer status`, `lumine2-steer planner --enable --preset qwen4` |
+| `--instruction-file PATH` | Client watches a UTF-8 text file. Save new text into it and that text becomes the instruction |
+| `--web-hud` | Client serves a control panel at `http://127.0.0.1:8765/`: objective, planner sub-goal, stuck detector, Pause/Resume, planner presets and an instruction box (`Ctrl+Enter` sends) |
+
+Instructions can be in any language, including Japanese, English and Chinese. Pausing releases every key and mouse button the model holds and keeps screen capture open, so the agent resumes at once.
+
+These tools use the server's live control plane (`/v1/control/*`). With a server that does not have it, `--instruction-file` and the Web HUD's instruction box still work: Client rebuilds its system prompt with the new instruction, and the server starts a new context for it. See [live steering and Next-Gen models](client/docs/CONFIGURATION.md#steering) for every option.
+
 <a id="output-format"></a>
 <a id="action-space"></a>
 <a id="special-tokens--output-format"></a>
@@ -190,7 +224,7 @@ At every step the model returns an optional thought and exactly one action, whic
 | [01 · Server installation](server/docs/INSTALL.md) | Environment, weights, startup, VRAM and verification |
 | [02 · Client installation](client/docs/INSTALL.md) | Connection, gameplay, stopping and logs |
 | [03 · Server configuration](server/docs/CONFIGURATION.md) | Inference parameters, SASH windows and backends |
-| [04 · Client configuration](client/docs/CONFIGURATION.md) | Tasks, keys, modes and adding new game prompts |
+| [04 · Client configuration](client/docs/CONFIGURATION.md) | Tasks, keys, modes, adding new game prompts, live steering and Next-Gen models |
 | [05 · Architecture & implementation](server/docs/ARCHITECTURE.md) | SASH diagrams, cache reuse and the inference engine |
 | [06 · API reference](server/docs/API.md) | Request formats, response examples, output format, action space and custom client integration |
 
@@ -211,13 +245,14 @@ Lumine2/
 │   └── LICENSE                   Apache 2.0
 └── client/                       Windows and Linux game client
     ├── docs/                     Installation · Configuration
-    ├── lumine2_client/           Capture, focus, input and evaluation loop
+    ├── lumine2_client/           Capture, focus, input, evaluation loop and live steering
     ├── prompts/                  Game prompts (games/) & mode templates (modes/)
     ├── tests/                    Package and installer tests
     ├── config.json               Task and game settings
     ├── install.ps1
     ├── install.sh
-    └── run.py                    Python command-line entry
+    ├── run.py                    Python command-line entry
+    └── steer.py                  Live steering command line (lumine2-steer)
 ```
 
 </details>

@@ -28,5 +28,17 @@ class InterruptibleModel:
     def last_request_timing(self):
         return getattr(self.client, "last_request_timing", None)
 
+    @property
+    def last_control_state(self):
+        return getattr(self.client, "last_control_state", None)
+
+    @property
+    def server_control_plane(self):
+        return getattr(self.client, "server_control_plane", None)
+
+    @property
+    def engine_backend(self):
+        return getattr(self.client, "engine_backend", None)
+
     def complete(self, messages, **kwargs):
         return self.stop.call(self.client.complete, messages, **kwargs)
