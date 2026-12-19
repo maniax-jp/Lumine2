@@ -1,0 +1,109 @@
+import base64
+import io
+import json
+import threading
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from sash import config
+from sash.control import ControlPlane
+from sash.nextgen import presets
+from sash.nextgen.action_bridge import ActionBridge, IDLE
+from sash.nextgen.planner import AsyncNextGenPlanner
+from sash.nextgen.stuck_detector import StuckDetector
+from sash.protocol.action_validation import parse_output
+from tests.test_control_plane import direct_server
+
+
+def frame(gray=0):
+    out = io.BytesIO()
+    Image.new("L", (32, 32), gray).save(out, "PNG")
+    return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+class EngineTests(unittest.TestCase):
+    def test_payloads(self):
+        frames = [(10, "a"), (10.2, "b")]
+        q = presets.build_payload("qwen4", "go", frames)
+        self.assertEqual((q["temperature"], q["top_p"], q["top_k"]), (1., .95, 20))
+        m = presets.build_payload("muse_glimmer_1_5", "走", frames, strength="xhigh")
+        self.assertEqual(m["chat_template_kwargs"]["reasoning_strength"], "xhigh")
+        parts = m["messages"][0]["content"][1:]
+        self.assertEqual([p.get("text") for p in parts], ["Time: 0.00s", None, "Time: 0.20s", None])
+        self.assertNotIn("top_k", presets.build_payload("generic_vlm", "go", frames))
+        env = {"ENGINE_BACKEND": "hybrid", "ATTENTION_BACKEND": "portable"}
+        config.apply_defaults(env)
+        self.assertEqual(env["PLANNER_ENABLED"], "1")
+
+    def test_actions(self):
+        bridge = ActionBridge()
+        for target in ([.8, .2], [800, 200]):
+            reply = bridge.convert(dict(target=target, keys=["LMB", "RMB", "MMB", "2", "bad"]))
+            self.assertIn("300 -300 0", reply)
+            self.assertEqual(reply.count("LB RB MB Two"), 6)
+            self.assertEqual(len(parse_output(reply)[1]), 6)
+        reply = bridge.convert('```json\n{"dx":99999,"wheel":-500,"slices":[["w"],["1"]]}\n```')
+        self.assertIn("10000 0 -120", reply)
+        self.assertEqual([a[1] for a in parse_output(reply)[1]], [["w"], ["1"], [], [], [], []])
+        self.assertEqual(bridge.convert(IDLE), IDLE)
+        with self.assertRaises(ValueError):
+            bridge.convert(IDLE + IDLE)
+
+    def test_stagnation(self):
+        detector = StuckDetector()
+        for _ in range(9):
+            snapshot = detector.observe("W", frame())
+        self.assertTrue(snapshot["is_stuck"])
+        self.assertFalse(detector.observe("W", frame(255))["is_stuck"])
+
+    def test_planner_http_and_once_only(self):
+        control = ControlPlane(enabled=True, interval=2)
+        worker = AsyncNextGenPlanner(control)
+        self.addCleanup(worker.pool.shutdown)
+        user = dict(content=[dict(type="image_url", image_url=dict(url=frame()))])
+        control.update("進む")
+        response = dict(choices=[dict(message=dict(content='{"subgoal":"turn","hud_notes":"map"}'))])
+        with patch("urllib.request.build_opener") as opener, patch.object(config, "get_str", wraps=config.get_str) as read:
+            read.side_effect = lambda name: None if name == "NEXTGEN_API_KEY" else config.BY_NAME[name].default
+            send = opener.return_value.open
+            send.return_value = io.BytesIO(json.dumps(response).encode())
+            worker.observe(user, "look" + IDLE)
+            send.assert_not_called()
+            worker.observe(user, IDLE)
+            worker.future.result(timeout=2)
+            payload = json.loads(send.call_args.args[0].data)
+            self.assertIn("進む", payload["messages"][0]["content"][0]["text"])
+            self.assertIn("[PLANNER SUBGOAL (qwen4)]: turn", control.consume_turn_directive(user)[0]["content"][-1]["text"])
+            self.assertEqual(control.consume_turn_directive(user), (user, False))
+
+    def test_stale_plan(self):
+        c = ControlPlane(enabled=True, interval=1)
+        worker = AsyncNextGenPlanner(c)
+        self.addCleanup(worker.pool.shutdown)
+        gate = threading.Event()
+        with patch.object(presets, "complete", side_effect=lambda _: gate.wait(2) and {"subgoal": "old"}):
+            worker.observe(dict(content=[dict(type="image_url", image_url="f")]), IDLE)
+            c.update("new")
+            gate.set()
+            worker.future.result(timeout=3)
+            self.assertFalse(c.summary()["planner_subgoal"])
+
+    def test_direct(self):
+        server = direct_server()
+        client = TestClient(server.app)
+        self.assertIsNone(server._state)
+        self.assertEqual(client.get("/health").json()["engine_backend"], "nextgen_vlm")
+        messages = [dict(role="user", content=[dict(type="image_url", image_url=frame())])]
+        with patch.object(presets, "complete", side_effect=["bad", {"keys": ["W"]}, IDLE, "bad", "bad"]) as send:
+            def chat(stream=False):
+                return client.post("/v1/chat/completions", json=dict(messages=messages, stream=stream))
+            self.assertIn("W", chat().json()["choices"][0]["message"]["content"])
+            self.assertIn("data: [DONE]", chat(True).text)
+            self.assertEqual(len(server._direct.frames), 2)
+            self.assertEqual(chat().json()["choices"][0]["message"]["content"], IDLE)
+            self.assertEqual(send.call_count, 5)
+            self.assertEqual(client.post("/reset").status_code, 200)
+            self.assertFalse(server._direct.frames)

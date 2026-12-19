@@ -1,0 +1,36 @@
+import time
+from http.client import HTTPException
+from collections import deque
+
+from sash.special_tokens import ACTION_START
+from . import presets
+from .action_bridge import ActionBridge, IDLE
+
+
+class DirectEngine:
+    def __init__(self, preset):
+        self.preset = preset
+        self.frames = deque(maxlen=6)
+        self.bridge = ActionBridge()
+
+    def turn(self, system, user, objective, force, action_only, max_tokens):
+        text, urls = presets.user_parts(user)
+        now = time.monotonic()
+        for i, url in enumerate(urls):
+            self.frames.append((now - .2 * (len(urls) - i - 1), url))
+        prompt = (f"{system}\nCurrent objective: {objective}\n{text}\n"
+                  "Control the game from the newest frame. Return only JSON with relative integer "
+                  "dx, dy, wheel and keys (e.g. W, Space, LB), or target [x,y] in 0..1 instead "
+                  "of deltas. Use slices instead of keys for six successive key lists.")
+        if force:
+            prompt += " Reassess the objective and scene before choosing the action."
+        for _ in range(2):
+            try:
+                payload = presets.build_payload(self.preset, prompt, list(self.frames), max_tokens)
+                reply = self.bridge.convert(presets.complete(payload))
+                return reply[reply.index(ACTION_START):] if action_only else reply
+            except (ValueError, KeyError, IndexError, TypeError, OverflowError, RecursionError):
+                prompt += " Previous output invalid. Return a single valid action object."
+            except (OSError, HTTPException):
+                break
+        return IDLE

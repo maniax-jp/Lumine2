@@ -90,6 +90,10 @@ if [[ "$PYTHON_BIN" == */* ]]; then
     PYTHON_BIN="$(cd -- "$(dirname -- "$PYTHON_BIN")" && pwd)/$(basename -- "$PYTHON_BIN")"
 fi
 export PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}"
+if [[ "${ENGINE_BACKEND:-sash}" == nextgen_vlm ]]; then
+    cd "$APP_DIR"
+    exec "$PYTHON_BIN" -m sash.server --host "${SERVER_HOST:-0.0.0.0}" --port "${PORT:-8000}" "$@"
+fi
 "$PYTHON_BIN" -m sash.check_install
 if [[ -z "${MODEL_PATH:-}" ]]; then
     : "${MODEL_REPO:?Set MODEL_PATH or MODEL_REPO explicitly; the installer does not choose model weights}"
