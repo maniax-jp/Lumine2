@@ -85,8 +85,11 @@ class RuntimeTests(unittest.TestCase):
             args, plan = self.command(preset, 4608)
             self.assertEqual(plan["fit_strategy"], "hybrid_vram_sysram_offload")
             self.assertIn("--no-mmproj-offload", args)
-            override = r"\.ffn_.*_exps\.=CPU" if preset == MUSE else "per_layer_token_embd=CPU"
-            for flag, value in (("--image-max-tokens", "512"), ("-ot", override), ("-b", "512"), ("-ub", "256")):
+            if preset == MUSE:
+                self.assertNotIn("-ot", args)
+            else:
+                self.assertEqual(args[args.index("-ot") + 1], "per_layer_token_embd=CPU")
+            for flag, value in (("--image-max-tokens", "512"), ("-b", "512"), ("-ub", "256")):
                 self.assertEqual(args[args.index(flag) + 1], value)
             self.assertEqual(args[args.index("-ngl") + 1], "6" if preset == "qwen4" else "auto")
             self.assertEqual(plan["speculative"], "none")
@@ -282,7 +285,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(args[args.index("--fit-target") + 1], str(10240 + 501))
         self.assertEqual(plan["vram_budget_mib"], 20499)
         self.assertEqual(args[args.index("--image-max-tokens") + 1], "512")
-        self.assertEqual(args[args.index("-ot") + 1], r"\.ffn_.*_exps\.=CPU")
+        self.assertNotIn("-ot", args)
         args, plan = self.command("qwen4", 18000)
         self.assertEqual(plan["fit_strategy"], "hybrid_vram_sysram_offload")
         self.assertIn("--no-mmproj-offload", args)
@@ -378,7 +381,7 @@ class RuntimeTests(unittest.TestCase):
         self.health.side_effect = health
         engine = DirectEngine("qwen4", manager)
         low = replace(self.hw, vram_free_mib=9000)
-        with patch.object(rt, "probe_hardware", side_effect=[self.hw, low, low]), ThreadPoolExecutor(2) as pool:
+        with patch.object(rt, "probe_hardware", side_effect=[self.hw, low, self.hw]), ThreadPoolExecutor(2) as pool:
             self.assertEqual(engine.turn("", {}, "", False, False, 32, self.s), IDLE)
             self.assertTrue(entered.wait(2))
             original = manager._deadline
@@ -389,10 +392,35 @@ class RuntimeTests(unittest.TestCase):
             self.assertGreater(manager._deadline, original)
         self.assertEqual(self.spawn.call_count, 2)
 
-    def test_margin_log_and_parent_signal(self):
+    def muse_refit_runtime(self, final_free):
+        self.s = replace(self.s, preset=MUSE)
         manager = self.fake_runtime()
         self.spawn.return_value.poll.return_value = None
-        with patch.object(rt, "probe_hardware", side_effect=[self.hw, replace(self.hw, vram_free_mib=9984)]):
+        probes = [replace(self.hw, vram_free_mib=free) for free in (16000, 572, 9984, final_free)]
+        self.enterContext(patch.object(rt, "probe_hardware", side_effect=probes))
+        return manager
+
+    def test_reserve_shortfall_after_two_refits(self):
+        manager = self.muse_refit_runtime(10239)
+        with self.assertRaises(rt.InsufficientVRAMError):
+            manager.ensure_ready(self.s)
+        self.assertEqual(self.spawn.call_count, 3)
+        status = manager.status_snapshot()
+        self.assertEqual(status["state"], "error")
+        self.assertIn("InsufficientVRAMError", status["last_error"])
+
+    def test_second_refit_meets_reserve(self):
+        manager = self.muse_refit_runtime(10240)
+        manager.ensure_ready(self.s)
+        self.assertEqual(manager.status_snapshot()["state"], "ready")
+        commands = [call.args[0] for call in self.spawn.call_args_list]
+        targets = [int(args[args.index("--fit-target") + 1]) for args in commands]
+        self.assertEqual(targets, [10240, 20420, 21188])
+
+    def test_reserve_log_and_parent_signal(self):
+        manager = self.fake_runtime()
+        self.spawn.return_value.poll.return_value = None
+        with patch.object(rt, "probe_hardware", side_effect=[self.hw, replace(self.hw, vram_free_mib=10240)]):
             manager.ensure_ready(self.s)
         self.assertEqual(self.spawn.call_count, 1)
         self.assertNotIn("NEXTGEN_API_KEY", self.spawn.call_args.kwargs["env"])

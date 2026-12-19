@@ -212,8 +212,6 @@ def build_llama_server_command(binary, files, settings, hw):
             args += ["--model-draft", str(files.dflash), "--spec-type", spec,
                      "--spec-draft-n-max", "15", "-ngld", "999"]
         args += ["--image-max-tokens", "512" if hybrid else "1024", "-ngl", "auto", "--top-k", "64"]
-        if hybrid:
-            args += ["-ot", r"\.ffn_.*_exps\.=CPU"]
     strategy = "gpu_resident_speculative" if spec != "none" else "gpu_resident"
     if hybrid:
         strategy = "hybrid_vram_sysram_offload"
@@ -464,7 +462,6 @@ class LocalLlamaRuntimeManager:
                     self._status = dict(_status(settings), state="external", last_error=_public_error(exc))
                     self._changed.notify_all()
                     return settings
-                self._adjusted = False
                 self._spawn(binary, files, settings)
             except Exception as exc:
                 self._failed(exc)
@@ -530,6 +527,7 @@ class LocalLlamaRuntimeManager:
 
     def _wait_ready(self, epoch):
         # Only the startup owner probes and refits. Other callers wait on _changed.
+        refits = 0
         while True:
             with self._lock:
                 if epoch != self._epoch:
@@ -547,8 +545,12 @@ class LocalLlamaRuntimeManager:
                 if epoch != self._epoch or child.poll() is not None:
                     continue
                 reserve = self.settings.game_vram_reserve_mib
-                if not self._adjusted and 0 < free and free + 256 < reserve:
-                    self._adjusted = True
+                if 0 < free < reserve:
+                    if refits >= 2:
+                        raise InsufficientVRAMError(
+                            f"Only {free} MiB VRAM free after {refits} refits, game reserve is {reserve} MiB"
+                        )
+                    refits += 1
                     args, env, group = self._launch_params
                     args = args.copy()
                     index = args.index("--fit-target") + 1
