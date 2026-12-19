@@ -25,6 +25,9 @@ def frame(gray=0):
 
 
 class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict("os.environ", NEXTGEN_RUNTIME="external"))
+
     def test_payloads(self):
         frames = [(10, "a"), (10.2, "b")]
         q = presets.build_payload("qwen4", "go", frames)
@@ -207,7 +210,7 @@ class EngineTests(unittest.TestCase):
         value = '<think>look\nleft</think> prose {example} {"dx":42,"nested":{"s":"}"}} end'
         self.assertEqual(presets.json_object(value)["dx"], 42)
         for preset in ("qwen4", "muse_glimmer_1_5"):
-            self.assertEqual(presets.build_payload(preset, "", [], 32)["max_tokens"], 1024)
+            self.assertEqual(presets.build_payload(preset, "", [], 32)["max_tokens"], 1536)
         server._control.update("go")
         with patch.object(presets, "complete", side_effect=[TimeoutError("private"), value, value]):
             def chat(only):

@@ -95,6 +95,54 @@ Checkpoint location, KV cache capacity and the context length used during fine-t
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Multimodal request format.</td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>RUNTIME</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">local_<wbr>llamacpp</code> | <code style="white-space: normal; overflow-wrap: anywhere;">external</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Select managed llama-server or an external endpoint.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>LLAMA_<wbr>SERVER_<wbr>BIN</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Path to llama-server b13501 or newer.</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>MODELS_<wbr>DIR</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">GGUF root (default ~/<wbr>.local/<wbr>share/<wbr>lumine2/<wbr>models).</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>LOCAL_<wbr>PORT</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">8081</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Loopback port (1–65535).</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>CTX_<wbr>LEN</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">16384</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Local context size (at least 2048 tokens).</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>GAME_<wbr>VRAM_<wbr>RESERVE_<wbr>MIB</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">10240</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">VRAM reserved for games (0–28672 MiB).</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>MAX_<wbr>SYSRAM_<wbr>MIB</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">36864</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Hybrid offload RAM budget (at least 4096 MiB).</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>REASONING_<wbr>BUDGET</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">512</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Local thinking tokens (-1 unlimited, 0 disables).</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>API_<wbr>URL</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">http:/<wbr>/<wbr>127.0.0.1:8080/<wbr>v1/<wbr>chat/<wbr>completions</code></td>
@@ -120,9 +168,9 @@ Checkpoint location, KV cache capacity and the context length used during fine-t
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>REASONING_<wbr>STRENGTH</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">low</code> | <code style="white-space: normal; overflow-wrap: anywhere;">medium</code> | <code style="white-space: normal; overflow-wrap: anywhere;">high</code> | <code style="white-space: normal; overflow-wrap: anywhere;">xhigh</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">low</code> | <code style="white-space: normal; overflow-wrap: anywhere;">medium</code> | <code style="white-space: normal; overflow-wrap: anywhere;">high</code> | <code style="white-space: normal; overflow-wrap: anywhere;">xhigh</code> | <code style="white-space: normal; overflow-wrap: anywhere;">off</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">medium</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">MuseGlimmer reasoning strength.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Reasoning effort (Qwen4 maps medium to high).</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PLANNER_<wbr>ENABLED</code></td>

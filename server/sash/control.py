@@ -12,6 +12,7 @@ from sash import config
 
 from fastapi import Depends, HTTPException, Request
 
+from .nextgen.local_runtime import LocalLlamaRuntimeManager
 from .nextgen.stuck_detector import StuckDetector
 from .nextgen.presets import MODELS, VLMSettings, clean_text
 
@@ -34,6 +35,7 @@ class ControlPlane:
     def __init__(self, preset="qwen4", enabled=False, interval=15):
         self.backend = config.get_str("ENGINE_BACKEND")
         self._settings = VLMSettings(preset)
+        self.runtime = LocalLlamaRuntimeManager(self._settings)
         self.lock = threading.RLock()
         self.active_instruction = ""
         self.instruction_version = 0
@@ -73,6 +75,9 @@ class ControlPlane:
                         pending_directive=self.pending_directive, force_next_thought=self.force_next_thought,
                         instruction_history=[dict(i) for i in self.instruction_history],
                         planner=dict(self.planner, model=settings.model_name, api_url=public_url(settings.api_url),
+                                     runtime=settings.runtime, ctx_len=settings.ctx_len,
+                                     game_vram_reserve_mib=settings.game_vram_reserve_mib,
+                                     runtime_status=self.runtime.status_snapshot(),
                                      reasoning_strength=settings.reasoning_strength, inflight=self.planner["running"]),
                         stuck_detector=self.stuck_detector.copy())
 
@@ -185,11 +190,17 @@ def install_routes(app, control, worker, reset_context):
     def planner():
         return control.snapshot()["planner"]
 
+    configure_lock = threading.Lock()
+
     @app.post("/v1/control/planner")
     def configure(body: dict, request: Request, authenticated=Depends(authorize)):
-        if not authenticated and ("api_url" in body or "api_key" in body):
+        if not authenticated and body.keys() & {"api_url", "api_key", "runtime", "ctx_len", "game_vram_reserve_mib"}:
             if not request.client or request.client.host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
                 raise HTTPException(403, "Endpoint changes require loopback or control authentication")
+        with configure_lock:
+            return apply_changes(body)
+
+    def apply_changes(body):
         with control.lock:
             plan = control.planner
             enabled = checked_bool(body.get("enabled", plan["enabled"]))
@@ -200,10 +211,20 @@ def install_routes(app, control, worker, reset_context):
                 raise HTTPException(400, "Invalid planner preset or interval_steps")
             current = control.settings()
             overrides = {}
+            if "runtime" in body:
+                if body["runtime"] not in config.BY_NAME["NEXTGEN_RUNTIME"].choices:
+                    raise HTTPException(400, "Invalid runtime")
+                overrides["runtime"] = body["runtime"]
+            for key, minimum, maximum in (("ctx_len", 2048, 1048576), ("game_vram_reserve_mib", 0, 28672)):
+                if key in body:
+                    if type(body[key]) is not int or not minimum <= body[key] <= maximum:
+                        raise HTTPException(400, f"Invalid {key}")
+                    overrides[key] = body[key]
             if "model" in body:
                 overrides["model"] = checked_text(body["model"], "model")
             if "reasoning_strength" in body:
-                if body["reasoning_strength"] not in ("low", "medium", "high", "xhigh"):
+                if body["reasoning_strength"] not in config.BY_NAME["NEXTGEN_REASONING_STRENGTH"].choices or (
+                        body["reasoning_strength"] == "off" and preset != "qwen4"):
                     raise HTTPException(400, "Invalid reasoning_strength")
                 overrides["reasoning_strength"] = body["reasoning_strength"]
             if "api_url" in body:
@@ -229,6 +250,7 @@ def install_routes(app, control, worker, reset_context):
                 control.clear_plan()
             control._settings = settings
             plan.update(enabled=enabled, interval_steps=interval, preset=preset)
-            if trigger:
-                worker.trigger()
-            return control.snapshot()
+        control.runtime.configure(settings, disable=body.get("enabled") is False)
+        if trigger:
+            worker.trigger()
+        return control.snapshot()

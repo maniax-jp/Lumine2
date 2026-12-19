@@ -60,14 +60,29 @@ SETTINGS: tuple[Setting, ...] = (
        "执行后端。混合模式自动启用规划器。", choices=("sash", "hybrid", "nextgen_vlm")),
     _s("NEXTGEN_PRESET", "str", "qwen4", MODEL, "Multimodal request format.",
        "多模态请求格式。", choices=("qwen4", "muse_glimmer_1_5", "generic_vlm")),
+    _s("NEXTGEN_RUNTIME", "str", "auto", MODEL, "Select managed llama-server or an external endpoint.",
+       "选择托管的 llama-server 或外部服务。", choices=("auto", "local_llamacpp", "external")),
+    _s("NEXTGEN_LLAMA_SERVER_BIN", "path", None, MODEL, "Path to llama-server b13501 or newer.",
+       "llama-server b13501 或更新版本的可执行文件路径。"),
+    _s("NEXTGEN_MODELS_DIR", "path", None, MODEL, "GGUF root (default ~/.local/share/lumine2/models).",
+       "GGUF 根目录（默认 ~/.local/share/lumine2/models）。"),
+    _s("NEXTGEN_LOCAL_PORT", "int", "8081", MODEL, "Loopback port (1–65535).", "本地监听端口（1–65535）。"),
+    _s("NEXTGEN_CTX_LEN", "int", "16384", MODEL, "Local context size (at least 2048 tokens).",
+       "本地上下文长度（至少 2048 个词元）。"),
+    _s("NEXTGEN_GAME_VRAM_RESERVE_MIB", "int", "10240", MODEL, "VRAM reserved for games (0–28672 MiB).",
+       "为游戏预留的显存（0–28672 MiB）。"),
+    _s("NEXTGEN_MAX_SYSRAM_MIB", "int", "36864", MODEL, "Hybrid offload RAM budget (at least 4096 MiB).",
+       "混合卸载的系统内存预算（至少 4096 MiB）。"),
+    _s("NEXTGEN_REASONING_BUDGET", "int", "512", MODEL, "Local thinking tokens (-1 unlimited, 0 disables).",
+       "本地思考词元预算（-1 不限，0 禁用）。"),
     _s("NEXTGEN_API_URL", "str", "http://127.0.0.1:8080/v1/chat/completions", MODEL,
        "OpenAI-compatible chat completions endpoint.", "兼容 OpenAI 的聊天补全接口地址。"),
     _s("NEXTGEN_MODEL", "str", None, MODEL, "Override the preset model ID.", "覆盖预设模型名称。"),
     _s("CONTROL_API_KEY", "str", None, MODEL, "Optional bearer token required for control API writes.",
        "设置后，控制 API 写入请求必须携带此 Bearer 令牌。"),
     _s("NEXTGEN_API_KEY", "str", None, MODEL, "Optional bearer token.", "可选的访问令牌。"),
-    _s("NEXTGEN_REASONING_STRENGTH", "str", "medium", MODEL, "MuseGlimmer reasoning strength.",
-       "MuseGlimmer 推理强度。", choices=("low", "medium", "high", "xhigh")),
+    _s("NEXTGEN_REASONING_STRENGTH", "str", "medium", MODEL, "Reasoning effort (Qwen4 maps medium to high).",
+       "推理强度（Qwen4 将 medium 映射为 high）。", choices=("low", "medium", "high", "xhigh", "off")),
     _s("PLANNER_ENABLED", "bool", "0", MODEL, "Enable asynchronous planning with SASH.",
        "为 SASH 启用异步规划。"),
     _s("PLANNER_INTERVAL_STEPS", "int", "15", MODEL, "Turns between periodic plans (positive).",
@@ -323,11 +338,24 @@ def get_float(name: str, environ=None) -> float:
 _GETTERS = {"bool": get_bool, "int": get_int, "float": get_float, "str": get_str, "path": get_str}
 
 
+_NEXTGEN_LIMITS = {
+    "NEXTGEN_LOCAL_PORT": (1, 65535),
+    "NEXTGEN_CTX_LEN": (2048, None),
+    "NEXTGEN_GAME_VRAM_RESERVE_MIB": (0, 28672),
+    "NEXTGEN_MAX_SYSRAM_MIB": (4096, None),
+    "NEXTGEN_REASONING_BUDGET": (-1, None),
+}
+
+
 def validate(environ=None) -> None:
     """Parse every setting that has a value, so a typo fails at startup, not mid-run."""
     for setting in SETTINGS:
         if _raw(setting.name, environ) is not None:
-            _GETTERS[setting.kind](setting.name, environ=environ)
+            value = _GETTERS[setting.kind](setting.name, environ=environ)
+            if setting.name in _NEXTGEN_LIMITS:
+                minimum, maximum = _NEXTGEN_LIMITS[setting.name]
+                if value < minimum or (maximum is not None and value > maximum):
+                    raise ValueError(f"{setting.name}={value} is out of range")
 
 
 # ── defaults ─────────────────────────────────────────────────────────────────

@@ -84,6 +84,11 @@ class AsyncNextGenPlanner:
     def _run(self, generation, settings, prompt, frames):
         started = time.monotonic()
         try:
+            with self.control.lock:
+                if generation != self.control.generation or not self.control.planner["enabled"]:
+                    raise OSError("Stale planner request")
+                epoch = self.control.runtime.epoch
+            settings = self.control.runtime.ensure_ready(settings, epoch)
             obj = presets.json_object(settings.request(prompt, frames))
             result = {key: presets.clean_text(obj.get(key, ""))[:1024]
                       for key in ("subgoal", "hud_notes", "unstuck_hint")}

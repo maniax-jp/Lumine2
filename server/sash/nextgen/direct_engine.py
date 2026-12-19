@@ -8,7 +8,8 @@ from .action_bridge import ActionBridge, IDLE
 
 
 class DirectEngine:
-    def __init__(self, preset):
+    def __init__(self, preset, runtime=None):
+        self.runtime = runtime
         self.preset = preset
         self.frames = deque(maxlen=6)
         self.bridge = ActionBridge()
@@ -27,6 +28,12 @@ class DirectEngine:
                   "of deltas. Use slices instead of keys for six successive key lists.")
         if force:
             prompt += " Reassess the objective and scene before choosing the action."
+        if self.runtime:
+            try:
+                settings = self.runtime.ensure_ready(settings)
+            except OSError as exc:
+                self.last_error = type(exc).__name__
+                return IDLE
         for _ in range(2):
             try:
                 thought, value = presets.split_thinking(settings.request(prompt, list(self.frames), max_tokens))

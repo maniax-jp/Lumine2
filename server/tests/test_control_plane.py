@@ -22,6 +22,7 @@ def direct_server():
 
 class ControlTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, NEXTGEN_RUNTIME="external"))
         self.server = direct_server()
         self.client = TestClient(self.server.app)
         self.path = "/v1/control/"
