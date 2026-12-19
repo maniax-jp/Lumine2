@@ -87,6 +87,30 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(snapshot["is_stuck"])
         self.assertFalse(detector.observe("W", frame(255))["is_stuck"])
 
+    def test_planner_frame_selection(self):
+        control = ControlPlane(enabled=True, interval=2)
+        worker = AsyncNextGenPlanner(control)
+        self.addCleanup(worker.pool.shutdown)
+        self.addCleanup(worker.motion_pool.shutdown)
+        frames = [(1, "first"), (2, "middle"), (3, "latest")]
+        hybrid = "hybrid_vram_sysram_offload"
+        for managed, strategy, expected in (
+            (True, hybrid, frames[-1:]),
+            (True, "gpu_resident", frames),
+            (True, "gpu_resident_speculative", frames),
+            (False, "external", frames),
+            (False, hybrid, frames),
+        ):
+            ready = presets.VLMSettings("muse_glimmer_1_5", managed=managed)
+            with (
+                self.subTest(managed=managed, strategy=strategy),
+                patch.object(control.runtime, "ensure_ready", return_value=ready),
+                patch.object(control.runtime, "status_snapshot", return_value={"fit_strategy": strategy}),
+                patch.object(presets.VLMSettings, "request", return_value='{"subgoal":"turn"}') as request,
+            ):
+                worker._run(control.generation, control.settings(), "go", frames)
+                request.assert_called_once_with("go", expected)
+
     def test_planner_http_and_once_only(self):
         control = ControlPlane(enabled=True, interval=2)
         worker = AsyncNextGenPlanner(control)

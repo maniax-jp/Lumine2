@@ -59,6 +59,13 @@ class RuntimeTests(unittest.TestCase):
                 rt, "_ram", return_value=(51200, 48900)):
             self.assertEqual(rt.probe_hardware(), rt.Hardware(32607, 14650, 51200, 48900))
 
+    def test_cpu_threads(self):
+        for count, t, tb in ((None, 4, 8), (2, 4, 4), (12, 6, 12), (16, 8, 16), (32, 8, 16)):
+            with self.subTest(count=count), patch.object(os, "cpu_count", return_value=count):
+                args, _ = self.command(MUSE, 4608)
+                self.assertEqual(args[args.index("-t") + 1], str(t))
+                self.assertEqual(args[args.index("-tb") + 1], str(tb))
+
     def test_plans(self):
         for preset, spec, k, n in (("qwen4", "draft-mtp", "20", "2"), (MUSE, "draft-dflash", "64", "15")):
             args, plan = self.command(preset, 22528)
@@ -67,14 +74,20 @@ class RuntimeTests(unittest.TestCase):
             flags = {"--spec-type": spec, "--spec-draft-n-max": n, "--top-k": k, "--fit-target": "10240",
                      "-fa": "on", "-np": "1", "-c": "16384", "--reasoning-budget": "512"}
             if preset == MUSE:
-                flags.update({"-ngld": "999", "--image-max-tokens": "2048", "-ngl": "auto"})
+                self.assertNotIn("-ot", args)
+                flags.update({"-ngld": "999", "--image-max-tokens": "1024", "-ngl": "auto"})
             else:
+                self.assertNotIn("--image-max-tokens", args)
                 self.assertIn("--moe-cache-fit", args)
                 flags.update({"-ot": "per_layer_token_embd=CPU", "--load-mode": "mmap", "--lazy-mode": "on"})
             for flag, value in flags.items():
                 self.assertEqual(args[args.index(flag) + 1], value)
             args, plan = self.command(preset, 4608)
             self.assertEqual(plan["fit_strategy"], "hybrid_vram_sysram_offload")
+            self.assertIn("--no-mmproj-offload", args)
+            override = r"\.ffn_.*_exps\.=CPU" if preset == MUSE else "per_layer_token_embd=CPU"
+            for flag, value in (("--image-max-tokens", "512"), ("-ot", override), ("-b", "512"), ("-ub", "256")):
+                self.assertEqual(args[args.index(flag) + 1], value)
             self.assertEqual(args[args.index("-ngl") + 1], "6" if preset == "qwen4" else "auto")
             self.assertEqual(plan["speculative"], "none")
             self.assertFalse({"--spec-type", "--model-draft", "-ngld"}.intersection(args))
@@ -268,6 +281,8 @@ class RuntimeTests(unittest.TestCase):
         args, plan = self.command(MUSE, 21000)
         self.assertEqual(args[args.index("--fit-target") + 1], str(10240 + 501))
         self.assertEqual(plan["vram_budget_mib"], 20499)
+        self.assertEqual(args[args.index("--image-max-tokens") + 1], "512")
+        self.assertEqual(args[args.index("-ot") + 1], r"\.ffn_.*_exps\.=CPU")
         args, plan = self.command("qwen4", 18000)
         self.assertEqual(plan["fit_strategy"], "hybrid_vram_sysram_offload")
         self.assertIn("--no-mmproj-offload", args)
