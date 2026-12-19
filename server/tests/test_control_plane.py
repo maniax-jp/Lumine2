@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -55,7 +56,6 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(health["active_instruction"], "move")
 
     def test_sash_health(self):
-        from types import SimpleNamespace
         from unittest.mock import Mock
 
         s = self.server
@@ -128,6 +128,21 @@ class ControlTests(unittest.TestCase):
                 self.assertEqual(turn.call_args.args[3], not only)
                 self.assertEqual(len(turn.call_args.args[1]["content"]), 1 if only else 2)
 
+    def test_paused_sash_reasoning_context(self):
+        s = self.server
+        self.client.post(self.path+"pause").raise_for_status()
+        s._direct = None
+        s.MODEL_PATH = "test"
+        s._state = SimpleNamespace()
+        s._state.reasoning_context = s.ReasoningHistory(15)
+        s._state.reasoning_context.reasoning.append([self.messages[-1]])
+        for images in (False, True):
+            response = self.client.post(self.chat, json=dict(
+                messages=self.messages, include_reasoning_context=True,
+                include_reasoning_context_images=images))
+            self.assertEqual(response.json()["reasoning_context"],
+                             s._snapshot_reasoning_context(allow_images=images))
+
     def test_pause_resume(self):
         self.client.post(self.path+"instruction", json={"instruction": "go"})
         self.assertTrue(self.client.post(self.path+"pause").json()["paused"])
@@ -161,7 +176,6 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.client.get(self.path+"planner").json()["interval_steps"], 3)
 
     def test_warm_sash_stream_preserves_prefix(self):
-        from types import SimpleNamespace
         from unittest.mock import Mock, AsyncMock
         s = self.server
         s._direct = None
