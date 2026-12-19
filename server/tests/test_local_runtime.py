@@ -293,14 +293,14 @@ class RuntimeTests(unittest.TestCase):
     def test_managed_transport(self):
         for preset in ("qwen4", MUSE):
             for managed in (False, True):
-                settings = replace(self.s, preset=preset, managed=managed)
+                settings = replace(self.s, preset=preset, managed=managed, reasoning_strength="medium")
                 with patch.object(rt.request, "build_opener") as opener:
                     opener.return_value.open.return_value = io.BytesIO(b'{"choices":[{"message":{"content":null}}]}')
                     self.assertEqual(settings.request("", [], 32), "")
                     req = opener.return_value.open.call_args.args[0]
                     payload = json.loads(req.data)
-                    self.assertEqual(payload["max_tokens"], 1536 if managed else 32)
-                    for key in ("reasoning_effort", "chat_template_kwargs", "top_k"):
+                    self.assertEqual(payload["max_tokens"], 1280 if managed else 32)
+                    for key in ("reasoning_budget", "reasoning_effort", "chat_template_kwargs", "top_k"):
                         self.assertEqual(key in payload, managed)
                     self.assertEqual(bool(req.get_header("Authorization")), not managed)
                     if managed:

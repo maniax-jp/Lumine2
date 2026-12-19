@@ -49,7 +49,8 @@ class AsyncNextGenPlanner:
             if self.motion is None or self.motion.done():
                 self.motion = self.motion_pool.submit(
                     self._motion, self.detector, action, urls[-1] if urls else None)
-            if self.pending or self.steps % c.planner["interval_steps"] == 0:
+            retry = c.planner["last_error"] and not c.planner["running"]
+            if retry or self.pending or self.steps % c.planner["interval_steps"] == 0:
                 self.trigger()
 
     def _motion(self, detector, action, url):

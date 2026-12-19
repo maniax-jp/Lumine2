@@ -12,6 +12,7 @@ MODELS = {
     "generic_vlm": ("default",),
 }
 CONTEXT_LENGTH = {"qwen4": 1_000_000, "muse_glimmer_1_5": 1_000_000}
+REASONING_BUDGETS = {"off": 0, "low": 256, "medium": 512, "high": 1024, "xhigh": 2048}
 
 
 def model_id(preset):
@@ -45,8 +46,6 @@ class VLMSettings:
 
 def build_payload(preset, prompt, frames, max_tokens=512, strength=None, model=None, *, managed=False):
     options = {}
-    if managed:
-        max_tokens = max(1536, max_tokens)
     strength = strength or config.get_str("NEXTGEN_REASONING_STRENGTH")
     if managed and preset == "qwen4":
         prompt += "\nKeep reasoning concise."
@@ -58,6 +57,10 @@ def build_payload(preset, prompt, frames, max_tokens=512, strength=None, model=N
             strength = "low"
         options.update(temperature=1.0, top_p=0.95, top_k=64, reasoning_effort=strength,
                        chat_template_kwargs=dict(reasoning_effort=strength, reasoning_strength=strength))
+    if managed:
+        budget = REASONING_BUDGETS[strength]
+        options["reasoning_budget"] = budget
+        max_tokens = max(max_tokens, budget + 768)
     parts = [{"type": "text", "text": prompt}]
     for timestamp, url in frames:
         if preset == "muse_glimmer_1_5":
@@ -110,17 +113,21 @@ def split_thinking(value):
     return " ".join(thoughts), remaining
 
 
+def _first_object(text):
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", text):
+        try:
+            obj, end = decoder.raw_decode(text, match.start())
+            return obj, text[match.start():end]
+        except json.JSONDecodeError:
+            continue
+    raise json.JSONDecodeError("Expected JSON object", text, 0)
+
+
 def json_object(value):
     if isinstance(value, str):
         _, value = split_thinking(value)
-        decoder = json.JSONDecoder()
-        for match in re.finditer(r"\{", value):
-            try:
-                obj, _ = decoder.raw_decode(value, match.start())
-                return obj
-            except json.JSONDecodeError:
-                continue
-        raise json.JSONDecodeError("Expected JSON object", value, 0)
+        return _first_object(value)[0]
     if not isinstance(value, dict):
         raise ValueError("Expected JSON object")
     return value
@@ -142,5 +149,13 @@ def complete(payload, *, api_url=None, api_key=None, timeout=20, managed=False):
     with opener.open(req, timeout=timeout) as response:
         message = json.load(response)["choices"][0]["message"]
         thought = message.get("reasoning_content") or message.get("reasoning")
-        content = message["content"] or ""
+        content = message.get("content") or ""
+        if managed and not content.strip() and thought:
+            for key in ("reasoning_content", "reasoning"):
+                if message.get(key):
+                    try:
+                        return _first_object(message[key])[1]
+                    except json.JSONDecodeError:
+                        continue
+            return thought
         return f"<think>{thought}</think>\n{content}" if thought else content

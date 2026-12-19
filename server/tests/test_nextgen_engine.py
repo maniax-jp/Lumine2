@@ -41,6 +41,28 @@ class EngineTests(unittest.TestCase):
         config.apply_defaults(env)
         self.assertEqual(env["PLANNER_ENABLED"], "1")
 
+    def test_managed_reasoning_budget(self):
+        for strength, budget in (("low", 256), ("medium", 512), ("high", 1024), ("xhigh", 2048)):
+            with self.subTest(strength=strength):
+                payload = presets.build_payload("muse_glimmer_1_5", "", [], strength=strength, managed=True)
+                self.assertEqual(payload["reasoning_budget"], budget)
+                self.assertGreaterEqual(payload["max_tokens"], budget + 768)
+
+    def test_managed_reasoning_only(self):
+        plan = '{"subgoal": "Press F", "hud_notes": "", "unstuck_hint": ""}'
+        settings = presets.VLMSettings("muse_glimmer_1_5", managed=True)
+        with patch("urllib.request.build_opener") as opener:
+            def complete(**fields):
+                response = dict(choices=[dict(message=dict(content="", **fields))])
+                opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
+                return settings.request("", [])
+
+            result = complete(reasoning_content=f"thinking... {plan} ...")
+            self.assertEqual(result, plan)
+            self.assertEqual(presets.json_object(result)["subgoal"], "Press F")
+            self.assertEqual(complete(reasoning_content="thinking", reasoning=plan), plan)
+            self.assertEqual(complete(reasoning="still thinking..."), "still thinking...")
+
     def test_actions(self):
         bridge = ActionBridge()
         for target in (dict(target=[.8, .2]), dict(target_1000=[800, 200])):
@@ -87,6 +109,26 @@ class EngineTests(unittest.TestCase):
             self.assertIn("[PLANNER SUBGOAL (qwen4)]: turn", staged["content"][-1]["text"])
             control.acknowledge_turn(token)
             self.assertEqual(control.stage_turn_directive(user)[:2], (user, False))
+
+    def test_failed_plan_retries_on_next_observation(self):
+        control = ControlPlane(enabled=True, interval=2)
+        worker = AsyncNextGenPlanner(control)
+        self.addCleanup(worker.pool.shutdown)
+        self.addCleanup(worker.motion_pool.shutdown)
+        user = dict(content=[dict(type="image_url", image_url=dict(url=frame()))])
+        with patch.object(presets, "complete", side_effect=["thinking...", {"subgoal": "Press F"}]):
+            worker.observe(user, IDLE)
+            worker.observe(user, IDLE)
+            worker.future.result(timeout=2)
+            failed = control.snapshot()["planner"]
+            self.assertEqual(failed["last_error"], "JSONDecodeError")
+            self.assertFalse(failed["inflight"])
+            worker.observe(user, IDLE)
+            worker.future.result(timeout=2)
+            recovered = control.snapshot()["planner"]
+            self.assertIsNone(recovered["last_error"])
+            self.assertFalse(recovered["inflight"])
+            self.assertEqual(recovered["active_subgoal"], "Press F")
 
     def test_stale_plan(self):
         c = ControlPlane(enabled=True, interval=1)
