@@ -95,6 +95,54 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">多模态请求格式。</td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>RUNTIME</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">local_<wbr>llamacpp</code> | <code style="white-space: normal; overflow-wrap: anywhere;">external</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">选择托管的 llama-server 或外部服务。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>LLAMA_<wbr>SERVER_<wbr>BIN</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">llama-server b13501 或更新版本的可执行文件路径。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>MODELS_<wbr>DIR</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">path</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">GGUF 根目录（默认 ~/<wbr>.local/<wbr>share/<wbr>lumine2/<wbr>models）。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>LOCAL_<wbr>PORT</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">8081</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">本地监听端口（1–65535）。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>CTX_<wbr>LEN</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">16384</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">本地上下文长度（2048-131072 个词元）。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>GAME_<wbr>VRAM_<wbr>RESERVE_<wbr>MIB</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">10240</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">为游戏预留的显存（0–28672 MiB）。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>MAX_<wbr>SYSRAM_<wbr>MIB</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">36864</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">混合卸载的系统内存预算（至少 4096 MiB）。</td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>REASONING_<wbr>BUDGET</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">512</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">本地思考词元预算（-1 不限，0 禁用）。</td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>API_<wbr>URL</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">http:/<wbr>/<wbr>127.0.0.1:8080/<wbr>v1/<wbr>chat/<wbr>completions</code></td>
@@ -120,9 +168,9 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>REASONING_<wbr>STRENGTH</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">low</code> | <code style="white-space: normal; overflow-wrap: anywhere;">medium</code> | <code style="white-space: normal; overflow-wrap: anywhere;">high</code> | <code style="white-space: normal; overflow-wrap: anywhere;">xhigh</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">low</code> | <code style="white-space: normal; overflow-wrap: anywhere;">medium</code> | <code style="white-space: normal; overflow-wrap: anywhere;">high</code> | <code style="white-space: normal; overflow-wrap: anywhere;">xhigh</code> | <code style="white-space: normal; overflow-wrap: anywhere;">off</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">medium</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">MuseGlimmer 推理强度。</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">推理强度（Qwen4 将 medium 映射为 high）。</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PLANNER_<wbr>ENABLED</code></td>

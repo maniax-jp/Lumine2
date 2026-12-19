@@ -26,26 +26,38 @@ class VLMSettings:
     api_key: str | None = field(default_factory=lambda: config.get_str("NEXTGEN_API_KEY"), repr=False)
     reasoning_strength: str = field(default_factory=lambda: config.get_str("NEXTGEN_REASONING_STRENGTH"))
 
+    managed: bool = False
+    runtime: str = field(default_factory=lambda: config.get_str("NEXTGEN_RUNTIME"))
+    game_vram_reserve_mib: int = field(default_factory=lambda: config.get_int("NEXTGEN_GAME_VRAM_RESERVE_MIB"))
+    ctx_len: int = field(default_factory=lambda: config.get_int("NEXTGEN_CTX_LEN"))
+
     @property
     def model_name(self):
         return self.model or model_id(self.preset)
 
     def request(self, prompt, frames, max_tokens=512):
         payload = build_payload(self.preset, prompt, frames, max_tokens,
-                                strength=self.reasoning_strength, model=self.model_name)
+                                strength=self.reasoning_strength, model=self.model_name, managed=self.managed)
+        if self.managed:
+            return complete(payload, api_url=self.api_url, timeout=180, managed=True)
         return complete(payload, api_url=self.api_url, api_key=self.api_key)
 
 
-def build_payload(preset, prompt, frames, max_tokens=512, strength=None, model=None):
+def build_payload(preset, prompt, frames, max_tokens=512, strength=None, model=None, *, managed=False):
     options = {}
-    if preset in ("qwen4", "muse_glimmer_1_5"):
-        max_tokens = max(1024, max_tokens)
-    if preset == "qwen4":
+    if managed:
+        max_tokens = max(1536, max_tokens)
+    strength = strength or config.get_str("NEXTGEN_REASONING_STRENGTH")
+    if managed and preset == "qwen4":
         prompt += "\nKeep reasoning concise."
-        options.update(temperature=1.0, top_p=0.95, top_k=20)
-    if preset == "muse_glimmer_1_5":
-        strength = strength or config.get_str("NEXTGEN_REASONING_STRENGTH")
-        options["chat_template_kwargs"] = {"reasoning_strength": strength}
+        effort = "high" if strength == "medium" else strength
+        options.update(temperature=1.0, top_p=0.95, top_k=20, reasoning_effort=effort,
+                       chat_template_kwargs=dict(preserve_thinking=True, reasoning_effort=effort))
+    if managed and preset == "muse_glimmer_1_5":
+        if strength == "off":
+            strength = "low"
+        options.update(temperature=1.0, top_p=0.95, top_k=64, reasoning_effort=strength,
+                       chat_template_kwargs=dict(reasoning_effort=strength, reasoning_strength=strength))
     parts = [{"type": "text", "text": prompt}]
     for timestamp, url in frames:
         if preset == "muse_glimmer_1_5":
@@ -119,12 +131,16 @@ class _NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def complete(payload, *, api_url=None, api_key=None):
+def complete(payload, *, api_url=None, api_key=None, timeout=20, managed=False):
     headers = {"Content-Type": "application/json"}
     if api_url is None and api_key is None:
         api_key = config.get_str("NEXTGEN_API_KEY")
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = request.Request(api_url or config.get_str("NEXTGEN_API_URL"), json.dumps(payload).encode(), headers)
-    with request.build_opener(_NoRedirect).open(req, timeout=20) as response:
-        return json.load(response)["choices"][0]["message"]["content"]
+    opener = request.build_opener(_NoRedirect, request.ProxyHandler({})) if managed else request.build_opener(_NoRedirect)
+    with opener.open(req, timeout=timeout) as response:
+        message = json.load(response)["choices"][0]["message"]
+        thought = message.get("reasoning_content") or message.get("reasoning")
+        content = message["content"] or ""
+        return f"<think>{thought}</think>\n{content}" if thought else content

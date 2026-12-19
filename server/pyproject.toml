@@ -39,6 +39,7 @@ dependencies = [
     "uvicorn==0.49.0",
     "huggingface-hub==1.24.0",
     "einops==0.8.2",
+    "psutil>=6; sys_platform == 'win32'",
     "orjson==3.11.9",
 ]
 

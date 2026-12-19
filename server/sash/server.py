@@ -43,7 +43,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 from sash.protocol.reasoning_history import ReasoningHistory, check_thought_format
 from sash.protocol.action_validation import validate_action_reply
@@ -76,7 +76,7 @@ _backend = config.get_str("ENGINE_BACKEND")
 _control = ControlPlane(config.get_str("NEXTGEN_PRESET"), config.get_bool("PLANNER_ENABLED"),
                         config.get_int("PLANNER_INTERVAL_STEPS"))
 _planner = AsyncNextGenPlanner(_control)
-_direct = DirectEngine(config.get_str("NEXTGEN_PRESET")) if _backend == "nextgen_vlm" else None
+_direct = DirectEngine(config.get_str("NEXTGEN_PRESET"), _control.runtime) if _backend == "nextgen_vlm" else None
 
 if _direct is None:
     import numpy as np
@@ -1999,7 +1999,18 @@ def _stream_chat_sync(
 
 # ── FastAPI app ────────────────────────────────────────────────────────────────
 
-app = FastAPI()
+@asynccontextmanager
+async def _lifespan(app):
+    try:
+        yield
+    finally:
+        with _control.lock:
+            _control.planner["enabled"] = False
+            _control.clear_plan()
+        await asyncio.to_thread(_control.runtime.stop)
+
+
+app = FastAPI(lifespan=_lifespan)
 
 
 @contextmanager
@@ -2429,7 +2440,8 @@ async def health():
     with _control.lock:
         summary = _control.summary()
         settings = _control.settings()
-    fields = dict(control_plane=True, engine_backend=_backend, control=summary, **summary)
+    fields = dict(control_plane=True, engine_backend=_backend, control=summary,
+                  nextgen_runtime=_control.runtime.status_snapshot(), **summary)
     if _direct:
         return dict(status="ok", engine=_backend, **fields, model=settings.model_name,
                     busy=_request_slot_lock.locked(), kv_seq=0,
