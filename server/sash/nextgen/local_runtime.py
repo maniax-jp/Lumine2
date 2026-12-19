@@ -178,7 +178,10 @@ def build_llama_server_command(binary, files, settings, hw):
     budget = hw.vram_free_mib - reserve - max(256, math.ceil(ctx * .05))
     if budget < 2048:
         raise InsufficientVRAMError("Less than 2048 MiB VRAM available after game reserve and context buffers")
+    tb = max(4, min(os.cpu_count() or 8, 16))
+    t = max(4, tb // 2)
     args = [str(binary), "--host", "127.0.0.1", "--port", str(config.get_int("NEXTGEN_LOCAL_PORT")),
+            "-t", str(t), "-tb", str(tb),
             "--model", str(files.model), "--mmproj", str(files.mmproj), "-c", str(ctx),
             "-np", "1", "-fa", "on", "--reasoning-format", "deepseek",
             "--reasoning-budget", str(config.get_int("NEXTGEN_REASONING_BUDGET")),
@@ -191,12 +194,11 @@ def build_llama_server_command(binary, files, settings, hw):
         if hybrid:
             # Include all shards. Leave slack for non-repeating tensors.
             cap = files.layers * (budget - 1536) // max(1, files.size_mib)
-            args += ["-ngl", str(min(files.layers, cap))]
+            args += ["-ngl", str(min(files.layers, cap)), "--image-max-tokens", "512"]
         if budget >= 16384:
             spec = "draft-mtp"
             args += ["--spec-type", spec, "--spec-draft-n-max", "2"]
     else:
-        args += ["--image-max-tokens", "2048", "-ngl", "auto", "--top-k", "64"]
         hybrid = budget < max(16800, files.size_mib)
         if budget >= 18500 and files.dflash and files.dflash.is_file():
             draft = math.ceil(files.dflash.stat().st_size / MIB)
@@ -209,10 +211,13 @@ def build_llama_server_command(binary, files, settings, hw):
             hybrid = budget < max(20500, files.size_mib)
             args += ["--model-draft", str(files.dflash), "--spec-type", spec,
                      "--spec-draft-n-max", "15", "-ngld", "999"]
+        args += ["--image-max-tokens", "512" if hybrid else "1024", "-ngl", "auto", "--top-k", "64"]
+        if hybrid:
+            args += ["-ot", r"\.ffn_.*_exps\.=CPU"]
     strategy = "gpu_resident_speculative" if spec != "none" else "gpu_resident"
     if hybrid:
         strategy = "hybrid_vram_sysram_offload"
-        args += ["--no-mmproj-offload", "-b", "256", "-ub", "128"]
+        args += ["--no-mmproj-offload", "-b", "512", "-ub", "256"]
     if hybrid or settings.preset == "qwen4":
         # Lower bound for host-resident weights. llama.cpp chooses the actual layer split.
         required = max(8192, files.size_mib - budget)

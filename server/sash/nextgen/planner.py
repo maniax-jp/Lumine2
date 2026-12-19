@@ -90,6 +90,9 @@ class AsyncNextGenPlanner:
                     raise OSError("Stale planner request")
                 epoch = self.control.runtime.epoch
             settings = self.control.runtime.ensure_ready(settings, epoch)
+            if (settings.managed and len(frames) > 1
+                    and self.control.runtime.status_snapshot().get("fit_strategy") == "hybrid_vram_sysram_offload"):
+                frames = frames[-1:]
             obj = presets.json_object(settings.request(prompt, frames))
             result = {key: presets.clean_text(obj.get(key, ""))[:1024]
                       for key in ("subgoal", "hud_notes", "unstuck_hint")}
