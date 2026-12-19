@@ -122,7 +122,7 @@ Checkpoint location, KV cache capacity and the context length used during fine-t
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>CTX_<wbr>LEN</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">16384</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Local context size (at least 2048 tokens).</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Local context size (2048-131072 tokens).</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>GAME_<wbr>VRAM_<wbr>RESERVE_<wbr>MIB</code></td>

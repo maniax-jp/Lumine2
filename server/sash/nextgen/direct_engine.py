@@ -30,7 +30,10 @@ class DirectEngine:
             prompt += " Reassess the objective and scene before choosing the action."
         if self.runtime:
             try:
-                settings = self.runtime.ensure_ready(settings)
+                settings = self.runtime.direct_settings(settings)
+                if settings is None:
+                    self.last_error = self.runtime.status_snapshot()["last_error"]
+                    return IDLE
             except OSError as exc:
                 self.last_error = type(exc).__name__
                 return IDLE

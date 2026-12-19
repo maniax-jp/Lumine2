@@ -30,9 +30,9 @@ class EngineTests(unittest.TestCase):
 
     def test_payloads(self):
         frames = [(10, "a"), (10.2, "b")]
-        q = presets.build_payload("qwen4", "go", frames)
+        q = presets.build_payload("qwen4", "go", frames, managed=True)
         self.assertEqual((q["temperature"], q["top_p"], q["top_k"]), (1., .95, 20))
-        m = presets.build_payload("muse_glimmer_1_5", "走", frames, strength="xhigh")
+        m = presets.build_payload("muse_glimmer_1_5", "走", frames, strength="xhigh", managed=True)
         self.assertEqual(m["chat_template_kwargs"]["reasoning_strength"], "xhigh")
         parts = m["messages"][0]["content"][1:]
         self.assertEqual([p.get("text") for p in parts], ["Time: 0.00s", None, "Time: 0.20s", None])
@@ -125,7 +125,7 @@ class EngineTests(unittest.TestCase):
             for call in send.call_args_list:
                 self.assertEqual(call.kwargs, dict(api_url=options["api_url"], api_key="private"))
                 self.assertEqual(call.args[0]["model"], "custom")
-                self.assertEqual(call.args[0]["chat_template_kwargs"]["reasoning_strength"], "high")
+                self.assertNotIn("chat_template_kwargs", call.args[0])
         client.post(endpoint, json=dict(api_key=None)).raise_for_status()
         self.assertIsNone(server._control.settings().api_key)
 
@@ -210,7 +210,7 @@ class EngineTests(unittest.TestCase):
         value = '<think>look\nleft</think> prose {example} {"dx":42,"nested":{"s":"}"}} end'
         self.assertEqual(presets.json_object(value)["dx"], 42)
         for preset in ("qwen4", "muse_glimmer_1_5"):
-            self.assertEqual(presets.build_payload(preset, "", [], 32)["max_tokens"], 1536)
+            self.assertEqual(presets.build_payload(preset, "", [], 32)["max_tokens"], 32)
         server._control.update("go")
         with patch.object(presets, "complete", side_effect=[TimeoutError("private"), value, value]):
             def chat(only):

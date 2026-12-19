@@ -194,7 +194,7 @@ def install_routes(app, control, worker, reset_context):
 
     @app.post("/v1/control/planner")
     def configure(body: dict, request: Request, authenticated=Depends(authorize)):
-        if not authenticated and body.keys() & {"api_url", "api_key", "runtime", "ctx_len", "game_vram_reserve_mib"}:
+        if not authenticated and body.keys() & {"preset", "enabled", "api_url", "api_key", "runtime", "ctx_len", "game_vram_reserve_mib"}:
             if not request.client or request.client.host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
                 raise HTTPException(403, "Endpoint changes require loopback or control authentication")
         with configure_lock:
@@ -215,13 +215,15 @@ def install_routes(app, control, worker, reset_context):
                 if body["runtime"] not in config.BY_NAME["NEXTGEN_RUNTIME"].choices:
                     raise HTTPException(400, "Invalid runtime")
                 overrides["runtime"] = body["runtime"]
-            for key, minimum, maximum in (("ctx_len", 2048, 1048576), ("game_vram_reserve_mib", 0, 28672)):
+            for key, minimum, maximum in (("ctx_len", 2048, 131072), ("game_vram_reserve_mib", 0, 28672)):
                 if key in body:
                     if type(body[key]) is not int or not minimum <= body[key] <= maximum:
                         raise HTTPException(400, f"Invalid {key}")
                     overrides[key] = body[key]
             if "model" in body:
                 overrides["model"] = checked_text(body["model"], "model")
+            if preset != "qwen4" and current.reasoning_strength == "off":
+                overrides["reasoning_strength"] = "low"
             if "reasoning_strength" in body:
                 if body["reasoning_strength"] not in config.BY_NAME["NEXTGEN_REASONING_STRENGTH"].choices or (
                         body["reasoning_strength"] == "off" and preset != "qwen4"):
@@ -250,7 +252,8 @@ def install_routes(app, control, worker, reset_context):
                 control.clear_plan()
             control._settings = settings
             plan.update(enabled=enabled, interval_steps=interval, preset=preset)
-        control.runtime.configure(settings, disable=body.get("enabled") is False)
+        control.runtime.configure(settings, disable=body.get("enabled") is False and
+                                  control.backend != "nextgen_vlm")
         if trigger:
             worker.trigger()
         return control.snapshot()

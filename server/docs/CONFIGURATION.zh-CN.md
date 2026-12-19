@@ -122,7 +122,7 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>CTX_<wbr>LEN</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">16384</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">本地上下文长度（至少 2048 个词元）。</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">本地上下文长度（2048-131072 个词元）。</td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">NEXTGEN_<wbr>GAME_<wbr>VRAM_<wbr>RESERVE_<wbr>MIB</code></td>

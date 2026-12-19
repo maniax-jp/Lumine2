@@ -67,8 +67,8 @@ SETTINGS: tuple[Setting, ...] = (
     _s("NEXTGEN_MODELS_DIR", "path", None, MODEL, "GGUF root (default ~/.local/share/lumine2/models).",
        "GGUF 根目录（默认 ~/.local/share/lumine2/models）。"),
     _s("NEXTGEN_LOCAL_PORT", "int", "8081", MODEL, "Loopback port (1–65535).", "本地监听端口（1–65535）。"),
-    _s("NEXTGEN_CTX_LEN", "int", "16384", MODEL, "Local context size (at least 2048 tokens).",
-       "本地上下文长度（至少 2048 个词元）。"),
+    _s("NEXTGEN_CTX_LEN", "int", "16384", MODEL, "Local context size (2048-131072 tokens).",
+       "本地上下文长度（2048-131072 个词元）。"),
     _s("NEXTGEN_GAME_VRAM_RESERVE_MIB", "int", "10240", MODEL, "VRAM reserved for games (0–28672 MiB).",
        "为游戏预留的显存（0–28672 MiB）。"),
     _s("NEXTGEN_MAX_SYSRAM_MIB", "int", "36864", MODEL, "Hybrid offload RAM budget (at least 4096 MiB).",
@@ -340,7 +340,7 @@ _GETTERS = {"bool": get_bool, "int": get_int, "float": get_float, "str": get_str
 
 _NEXTGEN_LIMITS = {
     "NEXTGEN_LOCAL_PORT": (1, 65535),
-    "NEXTGEN_CTX_LEN": (2048, None),
+    "NEXTGEN_CTX_LEN": (2048, 131072),
     "NEXTGEN_GAME_VRAM_RESERVE_MIB": (0, 28672),
     "NEXTGEN_MAX_SYSRAM_MIB": (4096, None),
     "NEXTGEN_REASONING_BUDGET": (-1, None),
