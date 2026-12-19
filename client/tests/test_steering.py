@@ -18,14 +18,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from control_server_fixture import IDLE_ACTION, ControlServer
+from control_server_fixture import IDLE_ACTION, RUNTIME_STATUS, ControlServer
 from lumine2_client import cli
+from lumine2_client.model import client as client_module
 from lumine2_client.model.client import (ControlPlaneUnavailable, ControlRequestError, ControlState, ModelClient,
                                          PLANNER_PRESETS, REASONING_STRENGTHS, make_model_client)
 from lumine2_client.run import _execute_batch, run_loop
-from lumine2_client.steering import (MAX_INSTRUCTION_CHARS, InstructionFileWatcher, LiveSteeringCoordinator,
-                                     clean_instruction, describe_event, summarize_state,
-                                     write_instruction_file)
+from lumine2_client.steering import (MAX_INSTRUCTION_CHARS, RUNTIME_STATUS_FIELDS, InstructionFileWatcher,
+                                     LiveSteeringCoordinator, clean_instruction, describe_event,
+                                     summarize_runtime_status, summarize_state, write_instruction_file)
 
 JAPANESE = "右の建物に入ってアイテムを回収して"
 CHINESE = "进入右边的商店购买弹药"
@@ -119,6 +120,67 @@ class ModelClientControlTests(ServerCase):
         with self.assertRaisesRegex(TypeError, "temperature"):
             client.update_planner_config(temperature=1.0)
         self.assertIs(client.server_control_plane, True)
+
+    def test_planner_runtime_fields_are_forwarded_as_the_contract_names_them(self):
+        server = self.serve(local_runtime=True)
+        client = self.connect(server)
+        self.assertEqual((client_module.PLANNER_RUNTIMES, client_module.GAME_VRAM_RESERVE_MIB_RANGE,
+                          client_module.PLANNER_CTX_LEN_RANGE, client_module.DEFAULT_GAME_VRAM_RESERVE_MIB),
+                         (("auto", "local_llamacpp", "external"), (0, 28672), (2048, 1048576), 10240))
+        for name in ("runtime", "game_vram_reserve_mib", "ctx_len"):
+            self.assertIn(name, client_module.PLANNER_FIELDS)
+        state = client.update_planner_config(enabled=True, preset="qwen4", runtime="local_llamacpp",
+                                             game_vram_reserve_mib=12288, ctx_len=32768, model=None)
+        self.assertEqual(server.bodies("/v1/control/planner")[-1],
+                         {"enabled": True, "preset": "qwen4", "runtime": "local_llamacpp",
+                          "game_vram_reserve_mib": 12288, "ctx_len": 32768})
+        planner = state["planner"]
+        self.assertEqual((planner["runtime"], planner["game_vram_reserve_mib"], planner["ctx_len"],
+                          planner["runtime_status"]["mode"], planner["runtime_status"]["vram_budget_mib"]),
+                         ("local_llamacpp", 12288, 32768, "local_llamacpp", 2362))
+        # Each field alone, at both ends of its range; 0 is a value, not an absent field.
+        for fields in ({"runtime": "auto"}, {"runtime": "external"}, {"game_vram_reserve_mib": 0},
+                       {"game_vram_reserve_mib": 28672}, {"ctx_len": 2048}, {"ctx_len": 1048576}):
+            with self.subTest(fields=fields):
+                client.update_planner_config(**fields)
+                self.assertEqual(server.bodies("/v1/control/planner")[-1], fields)
+        self.assertEqual(client.get_planner_config()["planner"]["runtime_status"]["state"], "external")
+
+    def test_invalid_planner_runtime_fields_are_refused_without_a_request(self):
+        server = self.serve(local_runtime=True)
+        client = self.connect(server)
+        for fields, message in (({"runtime": "cloud"}, "runtime must be one of auto, local_llamacpp, external"),
+                                ({"runtime": ""}, "runtime must be one of"),
+                                ({"runtime": 1}, "runtime must be one of"),
+                                ({"runtime": ["auto"]}, "runtime must be one of"),
+                                ({"game_vram_reserve_mib": -1}, "game_vram_reserve_mib must be an integer from 0 to 28672"),
+                                ({"game_vram_reserve_mib": 28673}, "game_vram_reserve_mib must be an integer"),
+                                ({"game_vram_reserve_mib": 10240.0}, "game_vram_reserve_mib must be an integer"),
+                                ({"game_vram_reserve_mib": "10240"}, "game_vram_reserve_mib must be an integer"),
+                                ({"game_vram_reserve_mib": True}, "game_vram_reserve_mib must be an integer"),
+                                ({"ctx_len": 2047}, "ctx_len must be an integer from 2048 to 1048576"),
+                                ({"ctx_len": 1048577}, "ctx_len must be an integer"),
+                                ({"ctx_len": "16384"}, "ctx_len must be an integer"),
+                                ({"ctx_len": False}, "ctx_len must be an integer"),
+                                ({"enabled": True, "runtime": "auto", "ctx_len": 1}, "ctx_len must be an integer")):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, message):
+                client.update_planner_config(**fields)
+        self.assertEqual(server.bodies("/v1/control/planner"), [])
+        self.assertEqual(client.control_sequence, 0)
+        # What the client lets through, the server may still refuse.
+        server.fail_with = (400, "Invalid game_vram_reserve_mib")
+        with self.assertRaisesRegex(ControlRequestError, "Invalid game_vram_reserve_mib") as raised:
+            client.update_planner_config(game_vram_reserve_mib=4096)
+        self.assertEqual(raised.exception.status, 400)
+
+    def test_runtime_fields_sent_to_a_server_from_before_them_change_nothing_else(self):
+        server = self.serve()
+        client = self.connect(server)
+        state = client.update_planner_config(enabled=True, preset="qwen4", runtime="auto",
+                                             game_vram_reserve_mib=10240)
+        self.assertEqual((state["planner"]["enabled"], state["planner"]["preset"]), (True, "qwen4"))
+        self.assertNotIn("runtime_status", state["planner"])
+        self.assertNotIn("nextgen_runtime", client.get_health())
 
     def test_control_routes_follow_a_reverse_proxy_mount_and_send_the_key(self):
         server = self.serve(mount="/proxy")
@@ -872,6 +934,39 @@ class LiveSteeringCoordinatorTests(ServerCase):
         empty = summarize_state(None)
         self.assertIsNone(empty["instruction"])
         self.assertEqual(empty["history"], [])
+        # A server without a local runtime: the fields are there and empty.
+        for planner in (summary["planner"], health["planner"], empty["planner"]):
+            self.assertEqual((planner["runtime"], planner["game_vram_reserve_mib"], planner["ctx_len"],
+                              planner["runtime_status"]), (None, None, None, None))
+
+    def test_summarize_state_reads_the_local_runtime_status(self):
+        server = self.serve(engine_backend="hybrid", local_runtime=True)
+        client = self.ready(server)
+        expected = {key: RUNTIME_STATUS[key] for key in RUNTIME_STATUS_FIELDS}
+        self.assertEqual(set(RUNTIME_STATUS) - set(RUNTIME_STATUS_FIELDS), {"pid", "listen_url"})
+        planner = summarize_state(client.get_control_state())["planner"]
+        self.assertEqual((planner["runtime"], planner["game_vram_reserve_mib"], planner["ctx_len"]),
+                         ("auto", 10240, 16384))
+        self.assertEqual(planner["runtime_status"], expected)
+        self.assertEqual(summarize_runtime_status(RUNTIME_STATUS), expected)
+        # GET /v1/control/planner may answer with the planner alone.
+        self.assertEqual(summarize_state({"planner": server.state["planner"]})["planner"]["runtime_status"],
+                         expected)
+        # /health carries the same object at its top level, and no planner settings.
+        health = summarize_state(client.get_health())["planner"]
+        self.assertEqual((health["runtime_status"], health["runtime"], health["game_vram_reserve_mib"]),
+                         (expected, None, None))
+        # The short control object of a completion has neither.
+        client.complete(FRAME)
+        self.assertIsNone(summarize_state(client.last_control_state)["planner"]["runtime_status"])
+        # A status with fields missing, an error, and things that are no status at all.
+        partial = summarize_runtime_status({"state": "error", "last_error": "CUDA out of memory", "new_field": 1})
+        self.assertEqual((partial["state"], partial["last_error"], partial["model_file"], partial["vram_budget_mib"]),
+                         ("error", "CUDA out of memory", None, None))
+        self.assertNotIn("new_field", partial)
+        for nothing in (None, "ready", 3, ["ready"]):
+            self.assertIsNone(summarize_runtime_status(nothing))
+            self.assertIsNone(summarize_state({"planner": {"runtime_status": nothing}})["planner"]["runtime_status"])
 
 
 class FakeGame:
@@ -1180,6 +1275,87 @@ class CommandLineTests(ServerCase):
             "model": "meta-models/Muse-Glimmer-1.5-30B", "reasoning_strength": "xhigh"})
         self.assertEqual((cli.PLANNER_PRESETS, cli.REASONING_STRENGTHS, cli.DEFAULT_HUD_PORT),
                          (PLANNER_PRESETS, REASONING_STRENGTHS, 8765))
+        self.assertEqual((cli.PLANNER_RUNTIMES, cli.GAME_VRAM_RESERVE_MIB_RANGE, cli.PLANNER_CTX_LEN_RANGE,
+                          cli.DEFAULT_GAME_VRAM_RESERVE_MIB),
+                         (client_module.PLANNER_RUNTIMES, client_module.GAME_VRAM_RESERVE_MIB_RANGE,
+                          client_module.PLANNER_CTX_LEN_RANGE, client_module.DEFAULT_GAME_VRAM_RESERVE_MIB))
+
+    def test_local_runtime_options_and_their_defaults(self):
+        args = cli.parse_args(self.GAME)
+        self.assertEqual((args.planner_runtime, args.game_vram_reserve_mib, args.planner_ctx_len),
+                         (None, None, None))
+        args = cli.parse_args([*self.GAME, "--planner-preset", "qwen4", "--planner-runtime", "local_llamacpp",
+                               "--game-vram-reserve-mib", "12288", "--planner-ctx-len", "32768"])
+        self.assertEqual(cli.planner_settings(args), {
+            "enabled": True, "preset": "qwen4", "runtime": "local_llamacpp", "game_vram_reserve_mib": 12288,
+            "ctx_len": 32768})
+        # The memory budget alone says how a local model is run; it does not switch the planner on.
+        for arguments, fields in ((["--game-vram-reserve-mib", "0"], {"game_vram_reserve_mib": 0}),
+                                  (["--game-vram-reserve-mib", "28672"], {"game_vram_reserve_mib": 28672}),
+                                  (["--planner-ctx-len", "2048"], {"ctx_len": 2048}),
+                                  (["--planner-ctx-len", "1048576"], {"ctx_len": 1048576}),
+                                  (["--planner-runtime", "auto"], {"runtime": "auto"}),
+                                  (["--planner-runtime", "external"], {"runtime": "external"})):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(cli.planner_settings(cli.parse_args([*self.GAME, *arguments])), fields)
+
+    def test_invalid_local_runtime_options_are_refused(self):
+        for arguments, message in ((["--planner-runtime", "cloud"], "--planner-runtime"),
+                                   (["--game-vram-reserve-mib", "-1"], "--game-vram-reserve-mib must be between 0 and 28672"),
+                                   (["--game-vram-reserve-mib", "28673"], "--game-vram-reserve-mib must be between"),
+                                   (["--game-vram-reserve-mib", "10GiB"], "--game-vram-reserve-mib"),
+                                   (["--game-vram-reserve-mib", "10240.5"], "--game-vram-reserve-mib"),
+                                   (["--planner-ctx-len", "2047"], "--planner-ctx-len must be between 2048 and 1048576"),
+                                   (["--planner-ctx-len", "1048577"], "--planner-ctx-len must be between"),
+                                   (["--planner-ctx-len", "16k"], "--planner-ctx-len")):
+            with self.subTest(arguments=arguments):
+                self.assertIn(message, self.refused(*arguments))
+
+    def test_local_runtime_options_configure_the_server_and_print_its_runtime(self):
+        server = self.serve(engine_backend="hybrid", local_runtime=True)
+        client = self.connect(server)
+        client.get_health()
+        args = cli.parse_args([*self.GAME, "--planner-preset", "muse_glimmer_1_5", "--planner-runtime", "auto",
+                               "--game-vram-reserve-mib", "12288", "--planner-ctx-len", "8192"])
+        with redirect_stdout(io.StringIO()) as printed:
+            state = cli.configure_planner(client, args)
+        self.assertEqual(server.bodies("/v1/control/planner"),
+                         [{"enabled": True, "preset": "muse_glimmer_1_5", "runtime": "auto",
+                           "game_vram_reserve_mib": 12288, "ctx_len": 8192}])
+        self.assertEqual(state["planner"]["runtime_status"]["game_vram_reserve_mib"], 12288)
+        self.assertEqual(printed.getvalue().splitlines(), [
+            "Next-Gen Planner: enabled=True, preset=muse_glimmer_1_5, model=Qwen/Qwen4-35B-A3B-FP8, "
+            "reasoning_strength=medium",
+            "Local runtime:   ready, runtime=auto, active_mode=local_llamacpp, "
+            "model_file=Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf, fit_strategy=hybrid_vram_sysram_offload, "
+            "speculative=none",
+            "VRAM budget:     model 2362 MiB, game reserve 12288 MiB, GPU total 32607 MiB, ctx_len=8192"])
+        # The reserve alone leaves the planner switched as it was.
+        with redirect_stdout(io.StringIO()):
+            cli.configure_planner(client, cli.parse_args([*self.GAME, "--game-vram-reserve-mib", "10240"]))
+        self.assertEqual(server.bodies("/v1/control/planner")[-1], {"game_vram_reserve_mib": 10240})
+
+    def test_local_runtime_options_warn_when_the_server_has_no_local_runtime(self):
+        server = self.serve()
+        client = self.connect(server)
+        client.get_health()
+        args = cli.parse_args([*self.GAME, "--planner-preset", "qwen4", "--game-vram-reserve-mib", "10240"])
+        with redirect_stdout(io.StringIO()) as printed:
+            self.assertIs(cli.configure_planner(client, args)["planner"]["enabled"], True)
+        self.assertIn("Next-Gen Planner: enabled=True, preset=qwen4", printed.getvalue())
+        self.assertIn("Warning: the server reports no local runtime", printed.getvalue())
+        self.assertNotIn("Local runtime:", printed.getvalue())
+        # Without those options nothing about a runtime is said.
+        with redirect_stdout(io.StringIO()) as printed:
+            cli.configure_planner(client, cli.parse_args([*self.GAME, "--planner-preset", "qwen4"]))
+        self.assertNotIn("runtime", printed.getvalue())
+        legacy = self.serve(legacy=True)
+        client = self.connect(legacy)
+        client.get_health()
+        with redirect_stdout(io.StringIO()) as printed:
+            self.assertIsNone(cli.configure_planner(client, args))
+        self.assertIn("Warning: --planner-* options and --game-vram-reserve-mib ignored", printed.getvalue())
+        self.assertEqual(legacy.bodies("/v1/control/planner"), [])
 
     def test_invalid_steering_options_are_refused(self):
         for arguments, message in ((["--hud-port", "0"], "--hud-port"), (["--hud-port", "70000"], "--hud-port"),

@@ -12,8 +12,9 @@ import sys
 import threading
 from urllib.parse import urlsplit
 
-from lumine2_client.model.client import (ControlPlaneUnavailable, PLANNER_PRESETS, REASONING_STRENGTHS,
-                                         _is_loopback)
+from lumine2_client.model.client import (ControlPlaneUnavailable, DEFAULT_GAME_VRAM_RESERVE_MIB,
+                                         GAME_VRAM_RESERVE_MIB_RANGE, PLANNER_PRESETS, PLANNER_RUNTIMES,
+                                         REASONING_STRENGTHS, _is_loopback, check_planner_runtime_fields)
 from lumine2_client.steering import clean_instruction, summarize_state
 
 DEFAULT_HOST = "127.0.0.1"
@@ -23,20 +24,31 @@ _DRAIN_LIMIT_BYTES = 1024 * 1024   # larger refused bodies end the connection un
 
 # One-click planner setups. The engine backend itself (sash, hybrid or
 # nextgen_vlm) is chosen when the server starts; these configure its planner.
+# With runtime "auto" the server runs the model itself on its RTX 5090 (32 GB
+# VRAM) and 64 GB of system RAM when it has the model files. "direct_label" is
+# shown instead of "label" when the engine backend is nextgen_vlm, where the
+# model drives the game directly and no SASH action model is loaded.
 QUICK_PRESETS = {
-    "sash_only": {"label": "SASH Only", "planner": {"enabled": False}},
-    "hybrid_qwen4": {"label": "Hybrid: SASH + Qwen4-35B-A3B",
-                     "planner": {"enabled": True, "preset": "qwen4"}},
-    "hybrid_muse_glimmer": {"label": "Hybrid: SASH + MuseGlimmer 1.5",
-                            "planner": {"enabled": True, "preset": "muse_glimmer_1_5"}},
-    "direct_vlm": {"label": "Direct VLM", "planner": {"enabled": True, "preset": "generic_vlm"}},
+    "sash_only": {"label": "SASH Only (planner off)", "planner": {"enabled": False}},
+    "hybrid_qwen4": {"label": "Hybrid: SASH + local Qwen4-35B-A3B (RTX 5090 + 64GB RAM)",
+                     "direct_label": "Direct: local Qwen4-35B-A3B (RTX 5090, draft-mtp)",
+                     "planner": {"enabled": True, "preset": "qwen4", "runtime": "auto"}},
+    "hybrid_muse_glimmer": {"label": "Hybrid: SASH + local MuseGlimmer 1.5 (RTX 5090 + 64GB RAM)",
+                            "direct_label": "Direct: local MuseGlimmer 1.5 (RTX 5090, draft-dflash)",
+                            "planner": {"enabled": True, "preset": "muse_glimmer_1_5", "runtime": "auto"}},
+    "external_vlm": {"label": "External VLM endpoint (generic_vlm)",
+                     "planner": {"enabled": True, "preset": "generic_vlm", "runtime": "external"}},
 }
+# Names from before a preset was renamed; still accepted from a page left open.
+_QUICK_ALIASES = {"direct_vlm": "external_vlm"}
 _PRESET_TO_QUICK = {"qwen4": "hybrid_qwen4", "muse_glimmer_1_5": "hybrid_muse_glimmer",
-                    "generic_vlm": "direct_vlm"}
+                    "generic_vlm": "external_vlm"}
 # The API key of a planner endpoint is deliberately not settable from a browser.
 _HUD_PLANNER_FIELDS = {"enabled": bool, "preset": str, "model": str, "api_url": str,
-                       "interval_steps": int, "reasoning_strength": str, "trigger_now": bool}
+                       "interval_steps": int, "reasoning_strength": str, "trigger_now": bool,
+                       "runtime": str, "game_vram_reserve_mib": int, "ctx_len": int}
 REDACTED = "[redacted]"
+REDACTED_USER = "[user]"
 _BEARER = re.compile(r"\b(bearer)\s+[A-Za-z0-9._~+/=-]+", re.I)
 _URL_USERINFO = re.compile(r"\b(https?://)[^\s/@\"'<>]+@", re.I)
 _URL_QUERY = re.compile(r"\b(https?://[^\s?#\"'<>]+)\?[^\s#\"'<>]*", re.I)
@@ -54,6 +66,44 @@ def redact(text, secrets=()):
     text = _BEARER.sub(rf"\1 {REDACTED}", text)
     text = _URL_USERINFO.sub(r"\1", text)
     return _URL_QUERY.sub(rf"\1?{REDACTED}", text)
+
+
+# A local model's failure text comes from llama-server and the file system: it
+# names paths inside the server user's home directory and may repeat a
+# download token or a key given on a command line.
+# The user name is one whole path segment and may hold spaces ("Jane Doe"). Spaces
+# are taken only when the segment then ends at a path separator or a quote, so
+# the words after a bare "/home/name" are kept.
+_NAME_PART = r"[^\\/\s\"'<>:|*?]+"
+_HOME_DIRECTORY = re.compile(
+    rf"([\\/](?:home|Users)[\\/]+)(?:{_NAME_PART}(?:[ \t]+{_NAME_PART})+(?=[\\/\"'])|{_NAME_PART})", re.I)
+_KNOWN_TOKEN = re.compile(r"\b(?:hf_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,})")
+# A value in quotes is taken up to its closing quote (or the end of the line when
+# it is not closed), so spaces inside it do not end the redaction early.
+_NAMED_SECRET = re.compile(
+    r"((?:--?(?:api[-_]?key|hf[-_]?token|token|password)(?:\s+|=|[\"'],\s*)"
+    r"|\b[A-Za-z0-9_]*(?:api[-_]?key|token(?!s)|secret|password|passwd)[A-Za-z0-9_]*[\"']?\s*[=:]\s*))"
+    r"(?:(\")(?:[^\"\\\r\n]|\\.)*(?:(\")|(?=[\r\n]|\Z))"
+    r"|(')(?:[^'\\\r\n]|\\.)*(?:(')|(?=[\r\n]|\Z))"
+    r"|([\"']?)[^\s\"',;&]+)", re.I)
+
+
+def _redact_named_secret(match):
+    prefix, double, double_end, single, single_end, loose = match.groups()
+    return prefix + (double or single or loose or "") + REDACTED + (double_end or single_end or "")
+
+
+def redact_runtime_error(text, secrets=()):
+    """redact(), and also user names in home directory paths and tokens, for a local runtime's error."""
+    text = redact(text, secrets)
+    text = _KNOWN_TOKEN.sub(REDACTED, text)
+    text = _NAMED_SECRET.sub(_redact_named_secret, text)
+    return _HOME_DIRECTORY.sub(lambda match: match.group(1) + REDACTED_USER, text)
+
+
+def _file_name(value):
+    """The last part of a path: the page shows which model is loaded, not where it is stored."""
+    return re.split(r"[\\/]", value)[-1] if isinstance(value, str) else value
 
 
 def clean_hud_address(host, port):
@@ -115,16 +165,31 @@ def quick_preset_of(planner):
     if planner.get("enabled") is False:
         return "sash_only"
     if planner.get("enabled") is True:
-        return _PRESET_TO_QUICK.get(planner.get("preset"))
+        name = _PRESET_TO_QUICK.get(planner.get("preset"))
+        if name in ("hybrid_qwen4", "hybrid_muse_glimmer") and planner.get("runtime") == "external":
+            return None  # that model at an external endpoint: none of the local presets
+        return name
     return None
+
+
+def quick_preset_labels(engine_backend=None):
+    """The preset names and their labels for a server with this engine backend."""
+    key = "direct_label" if engine_backend == "nextgen_vlm" else "label"
+    return {name: preset.get(key, preset["label"]) for name, preset in QUICK_PRESETS.items()}
 
 
 def planner_update(payload):
     """Validate a browser's planner request and return the fields for the server."""
+    if "api_key" in payload:
+        raise HudError(400, "api_key cannot be set from the Web HUD")
+    unknown = sorted(set(payload) - set(_HUD_PLANNER_FIELDS) - {"quick_preset"})
+    if unknown:
+        raise HudError(400, f"Unknown planner setting: {', '.join(map(str, unknown))}")
     fields = {}
     quick = payload.get("quick_preset")
     if quick is not None:
-        if quick not in QUICK_PRESETS:
+        quick = _QUICK_ALIASES.get(quick, quick) if isinstance(quick, str) else quick
+        if not isinstance(quick, str) or quick not in QUICK_PRESETS:
             raise HudError(400, f"Unknown quick preset: {quick!r}")
         fields.update(QUICK_PRESETS[quick]["planner"])
     for key, kind in _HUD_PLANNER_FIELDS.items():
@@ -140,6 +205,10 @@ def planner_update(payload):
         raise HudError(400, f"reasoning_strength must be one of {', '.join(REASONING_STRENGTHS)}")
     if "interval_steps" in fields and fields["interval_steps"] < 1:
         raise HudError(400, "interval_steps must be at least 1")
+    try:
+        check_planner_runtime_fields(fields)
+    except ValueError as exc:
+        raise HudError(400, str(exc)) from exc
     if not fields:
         raise HudError(400, "No planner setting given")
     return fields
@@ -155,14 +224,31 @@ class HudBackend:
     def redact(self, text):
         return redact(text, getattr(self.client, "secrets", ()))
 
+    def _planner_for_page(self, planner):
+        """A summarized planner with nothing in it that a browser should not see."""
+        if isinstance(planner["last_error"], str):
+            # Text of the planner's own failed request, repeated by the server.
+            planner["last_error"] = self.redact(planner["last_error"])
+        status = planner["runtime_status"]
+        if status is not None:
+            for key in ("model_file", "mmproj_file"):
+                status[key] = _file_name(status[key])
+            if status["last_error"] is not None:
+                status["last_error"] = redact_runtime_error(status["last_error"],
+                                                            getattr(self.client, "secrets", ()))
+        return planner
+
     def _legacy(self, action):
         return HudError(501, f"The model server has no live control plane, so {action} is not available.")
 
     def state(self):
         local = self.coordinator.snapshot() if self.coordinator is not None else None
         result = {"ok": True, "control_plane": False, "error": None, "local": local,
-                  "quick_presets": {name: preset["label"] for name, preset in QUICK_PRESETS.items()},
-                  "reasoning_strengths": list(REASONING_STRENGTHS)}
+                  "reasoning_strengths": list(REASONING_STRENGTHS),
+                  "planner_runtimes": list(PLANNER_RUNTIMES),
+                  "game_vram_reserve_mib": {"default": DEFAULT_GAME_VRAM_RESERVE_MIB,
+                                            "min": GAME_VRAM_RESERVE_MIB_RANGE[0],
+                                            "max": GAME_VRAM_RESERVE_MIB_RANGE[1]}}
         state = None
         if self.client.server_control_plane is not False:
             try:
@@ -195,9 +281,11 @@ class HudBackend:
                     summary["history"].append(text)
         summary["engine_backend"] = summary["engine_backend"] or self.client.engine_backend
         summary["quick_preset"] = quick_preset_of(summary["planner"])
-        if isinstance(summary["planner"]["last_error"], str):
-            # Text of the planner's own failed request, repeated by the server.
-            summary["planner"]["last_error"] = self.redact(summary["planner"]["last_error"])
+        planner = self._planner_for_page(summary["planner"])
+        # False for a server from before the local runtime: the page then
+        # leaves its runtime controls off.
+        result["local_runtime"] = planner["runtime_status"] is not None or planner["runtime"] is not None
+        result["quick_presets"] = quick_preset_labels(summary["engine_backend"])
         result["state"] = summary
         return result
 
@@ -248,10 +336,9 @@ class HudBackend:
             state = self.client.update_planner_config(**fields)
         except ControlPlaneUnavailable as exc:
             raise self._legacy("the Next-Gen Planner") from exc
-        planner = summarize_state(state)["planner"]
-        if isinstance(planner["last_error"], str):
-            planner["last_error"] = self.redact(planner["last_error"])
-        return {"ok": True, "planner": planner}
+        if "planner" not in state:
+            state = {"planner": state}  # a server may answer with the planner alone
+        return {"ok": True, "planner": self._planner_for_page(summarize_state(state)["planner"])}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -461,13 +548,18 @@ PAGE = r"""<!doctype html>
            font-size:13px; white-space:nowrap; }
   .ok { color:var(--ok); border-color:var(--ok); } .warn { color:var(--warn); border-color:var(--warn); }
   .bad { color:var(--bad); border-color:var(--bad); }
-  button, select, textarea { font: inherit; color:var(--text); background:#0f1319; border:1px solid var(--line);
-           border-radius:8px; }
+  .pulse { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity:.4; } }
+  @media (prefers-reduced-motion: reduce) { .pulse { animation:none; } }
+  button, select, textarea, input[type=number] { font: inherit; color:var(--text); background:#0f1319;
+           border:1px solid var(--line); border-radius:8px; }
+  input[type=number] { padding:8px; width:9em; }
+  input:disabled, select:disabled { opacity:.5; }
   button { padding:8px 14px; cursor:pointer; }
   button:hover:not(:disabled) { border-color:var(--accent); }
   button:disabled { opacity:.5; cursor:default; }
   button.primary { background:var(--accent); border-color:var(--accent); color:#06121f; font-weight:600; }
-  button:focus-visible, select:focus-visible, textarea:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
   select { padding:8px; max-width:100%; }
   textarea { width:100%; min-height:92px; padding:10px; resize:vertical; }
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:10px; }
@@ -530,6 +622,23 @@ PAGE = r"""<!doctype html>
       <div class="dim" style="margin-top:8px">エンジンバックエンド自体はサーバー起動時に決まります。ここではプランナーを切り替えます。 /
         The engine backend is fixed when the server starts; these presets configure its planner.</div>
     </section>
+    <section class="wide">
+      <h2>ローカル実行とメモリ予算 / LOCAL RUNTIME &amp; RTX 5090 MEMORY BUDGET</h2>
+      <div><span id="rtState" class="badge">–</span> <span id="rtMode" class="dim"></span></div>
+      <div id="rtModel" class="value" style="margin-top:8px">–</div>
+      <div id="rtMeta" class="dim"></div>
+      <div id="rtMemory" class="dim"></div>
+      <div id="rtError" class="dim" style="color:var(--bad)"></div>
+      <div class="row">
+        <label for="runtime">実行方式 / Runtime</label>
+        <select id="runtime"></select>
+        <label for="reserve">ゲーム用に空ける VRAM / Game VRAM Reserve (MiB)</label>
+        <input type="number" id="reserve" min="0" max="28672" step="256" value="10240" inputmode="numeric">
+        <button id="applyRuntime">適用 / Apply</button>
+      </div>
+      <div class="dim" style="margin-top:8px">RTX 5090 (32GB VRAM) + 64GB RAM: サーバーはゲーム用の VRAM を残し、残りの VRAM とシステム RAM にモデルを配置します。変更するとローカルモデルが再起動することがあります。 /
+        The server keeps this much VRAM free for the game and fits the local model into the rest of the VRAM and system RAM. A change may restart the local model.</div>
+    </section>
   </div>
 </main>
 <script>
@@ -537,6 +646,13 @@ PAGE = r"""<!doctype html>
 const $ = id => document.getElementById(id);
 const HISTORY_KEY = "lumine2.hud.history";
 let paused = false, optionsReady = false, busy = false;
+// Set while a runtime control holds a value the user chose but has not applied.
+let runtimeDirty = false, reserveDirty = false, reserveLimits = { min: 0, max: 28672 };
+const RUNTIME_STATES = {
+  ready: ["準備完了 / Ready", "ok"], starting: ["起動中… / Starting…", "warn pulse"],
+  stopped: ["停止 / Stopped", ""], error: ["エラー / Error", "bad"], external: ["外部エンドポイント / External", ""]
+};
+const mib = value => typeof value === "number" ? value.toLocaleString("en-US") + " MiB" : "–";
 
 function localHistory() {
   try { const v = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); return Array.isArray(v) ? v.filter(x => typeof x === "string") : []; }
@@ -572,14 +688,50 @@ function renderChips(serverHistory) {
   }));
 }
 
+function renderRuntime(data, p) {
+  const r = p.runtime_status, on = !!(data.control_plane && data.local_runtime);
+  if (!r) {
+    badge($("rtState"), data.local_runtime ? "–" : "未対応 / Not reported", "");
+    $("rtMode").textContent = data.local_runtime ? "" : "このサーバーはローカル実行の状態を報告しません / This server does not report a local runtime";
+    $("rtModel").textContent = "–";
+    for (const id of ["rtMeta", "rtMemory", "rtError"]) $(id).textContent = "";
+  } else {
+    const [text, kind] = RUNTIME_STATES[r.state] || [r.state || "–", ""];
+    badge($("rtState"), text, kind);
+    $("rtMode").textContent = [(p.runtime || r.mode) ? "runtime=" + (p.runtime || r.mode) : "",
+      r.active_mode ? "active_mode=" + r.active_mode : "", r.preset || ""].filter(Boolean).join(" · ");
+    $("rtModel").textContent = r.model_file || "(ローカルモデルなし / no local model loaded)";
+    $("rtMeta").textContent = ["offload: " + (r.fit_strategy || "–"), "speculative: " + (r.speculative || "none"),
+      r.mmproj_file ? "mmproj: " + r.mmproj_file : "",
+      (r.ctx_len ?? p.ctx_len) != null ? "ctx_len=" + (r.ctx_len ?? p.ctx_len) : ""].filter(Boolean).join(" · ");
+    $("rtMemory").textContent = ["VRAM budget: " + mib(r.vram_budget_mib),
+      "Game VRAM Reserve: " + mib(r.game_vram_reserve_mib ?? p.game_vram_reserve_mib),
+      r.vram_total_mib != null ? "GPU total: " + mib(r.vram_total_mib) : "",
+      r.vram_free_before_mib != null ? "free before load: " + mib(r.vram_free_before_mib) : "",
+      r.sysram_avail_mib != null ? "system RAM: " + mib(r.sysram_avail_mib) + " free of " + mib(r.sysram_total_mib) : ""
+    ].filter(Boolean).join(" · ");
+    $("rtError").textContent = r.last_error ? "error: " + r.last_error : "";
+  }
+  const runtime = p.runtime || (r && r.mode), reserve = p.game_vram_reserve_mib ?? (r && r.game_vram_reserve_mib);
+  if (!runtimeDirty && document.activeElement !== $("runtime") && runtime) $("runtime").value = runtime;
+  if (!reserveDirty && document.activeElement !== $("reserve") && typeof reserve === "number") $("reserve").value = reserve;
+  for (const id of ["runtime", "reserve", "applyRuntime"]) $(id).disabled = !on;
+}
+
 function render(data) {
   const s = data.state, p = s.planner || {};
   if (!optionsReady) {
-    for (const [value, label] of Object.entries(data.quick_presets)) $("preset").add(new Option(label, value));
+    for (const value of Object.keys(data.quick_presets)) $("preset").add(new Option(value, value));
     for (const value of data.reasoning_strengths) $("strength").add(new Option(value, value));
     $("strength").value = "medium";
+    for (const value of data.planner_runtimes) $("runtime").add(new Option(value, value));
+    reserveLimits = data.game_vram_reserve_mib;
+    $("reserve").min = reserveLimits.min; $("reserve").max = reserveLimits.max;
+    $("reserve").value = reserveLimits.default;
     optionsReady = true;
   }
+  // The labels follow the engine backend: Hybrid with SASH, Direct without it.
+  for (const option of $("preset").options) option.textContent = data.quick_presets[option.value] || option.value;
   badge($("link"), data.ok ? "接続済み / Connected" : "サーバーエラー / Server error", data.ok ? "ok" : "bad");
   if (!data.ok && data.error) say(data.error, "bad");
   $("backend").textContent = s.engine_backend || "–";
@@ -607,6 +759,7 @@ function render(data) {
   if (document.activeElement !== $("preset") && s.quick_preset) $("preset").value = s.quick_preset;
   if (document.activeElement !== $("strength") && p.reasoning_strength) $("strength").value = p.reasoning_strength;
   for (const id of ["applyPreset", "replan", "preset", "strength"]) $(id).disabled = !data.control_plane;
+  renderRuntime(data, p);
   renderChips(s.history || []);
 }
 
@@ -643,6 +796,20 @@ $("applyPreset").addEventListener("click", () => {
 });
 $("replan").addEventListener("click", () => act(() => api("/api/planner", { trigger_now: true }),
   "再計画を依頼しました / Replan requested"));
+$("runtime").addEventListener("change", () => { runtimeDirty = true; });
+$("reserve").addEventListener("input", () => { reserveDirty = true; });
+$("applyRuntime").addEventListener("click", () => {
+  const text = $("reserve").value.trim(), reserve = Number(text);
+  if (!/^\d+$/.test(text) || reserve < reserveLimits.min || reserve > reserveLimits.max) {
+    say("Game VRAM Reserve は " + reserveLimits.min + "〜" + reserveLimits.max + " MiB の整数で指定してください / "
+        + "Game VRAM Reserve must be a whole number of MiB from " + reserveLimits.min + " to " + reserveLimits.max, "bad");
+    return;
+  }
+  act(async () => {
+    await api("/api/planner", { runtime: $("runtime").value, game_vram_reserve_mib: reserve });
+    runtimeDirty = reserveDirty = false;
+  }, "ローカル実行の設定を適用しました / Runtime settings applied");
+});
 refresh();
 setInterval(refresh, 1000);
 </script>

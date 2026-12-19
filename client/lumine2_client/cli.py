@@ -18,6 +18,10 @@ DEFAULT_HUD_HOST = "127.0.0.1"
 DEFAULT_HUD_PORT = 8765
 PLANNER_PRESETS = ("qwen4", "muse_glimmer_1_5", "generic_vlm")
 REASONING_STRENGTHS = ("low", "medium", "high", "xhigh")
+PLANNER_RUNTIMES = ("auto", "local_llamacpp", "external")
+DEFAULT_GAME_VRAM_RESERVE_MIB = 10240
+GAME_VRAM_RESERVE_MIB_RANGE = (0, 28672)
+PLANNER_CTX_LEN_RANGE = (2048, 1048576)
 
 
 def parse_args(argv=None):
@@ -74,6 +78,17 @@ def parse_args(argv=None):
     planner.add_argument("--planner-model", metavar="MODEL", help="Planner model name")
     planner.add_argument("--planner-reasoning-strength", choices=REASONING_STRENGTHS,
                          help="Planner reasoning effort")
+    planner.add_argument("--planner-runtime", choices=PLANNER_RUNTIMES,
+                         help="Where the planning model runs: on the server's own GPU through llama.cpp "
+                              "(local_llamacpp), at --planner-api-url (external), or local when the "
+                              "server has the model files (auto)")
+    planner.add_argument("--game-vram-reserve-mib", type=int, metavar="MIB",
+                         help="VRAM the server leaves free for the game when it sizes a local model, "
+                              f"{GAME_VRAM_RESERVE_MIB_RANGE[0]}..{GAME_VRAM_RESERVE_MIB_RANGE[1]} MiB "
+                              f"(server default: {DEFAULT_GAME_VRAM_RESERVE_MIB})")
+    planner.add_argument("--planner-ctx-len", type=int, metavar="TOKENS",
+                         help="Context length of a local planning model, "
+                              f"{PLANNER_CTX_LEN_RANGE[0]}..{PLANNER_CTX_LEN_RANGE[1]} tokens")
     args = parser.parse_args(argv)
     from lumine2_client.web_hud import clean_hud_address
 
@@ -94,6 +109,11 @@ def parse_args(argv=None):
         args.planner_model = args.planner_model.strip()
         if not args.planner_model:
             parser.error("--planner-model must not be empty")
+    for option, value, (low, high) in (
+            ("--game-vram-reserve-mib", args.game_vram_reserve_mib, GAME_VRAM_RESERVE_MIB_RANGE),
+            ("--planner-ctx-len", args.planner_ctx_len, PLANNER_CTX_LEN_RANGE)):
+        if value is not None and not low <= value <= high:
+            parser.error(f"{option} must be between {low} and {high}")
     if args.stop_on_stdin_close:
         try:
             args.stop_descriptor = sys.stdin.fileno()
@@ -225,15 +245,25 @@ def build_system_prompt(template, instruction, history_rounds=None):
 
 
 def planner_settings(args):
-    """Planner fields requested on the command line; empty when none was given."""
+    """Planner fields requested on the command line; empty when none was given.
+
+    Choosing a model (preset, address, name or reasoning effort) also enables
+    the planner. The runtime, the game's VRAM reserve and the context length
+    only say how the server runs a local model, and leave "enabled" as it is.
+    """
     fields = {"preset": args.planner_preset, "api_url": args.planner_api_url, "model": args.planner_model,
               "reasoning_strength": args.planner_reasoning_strength}
     fields = {key: value for key, value in fields.items() if value is not None}
-    return {"enabled": True, **fields} if fields else {}
+    if fields:
+        fields = {"enabled": True, **fields}
+    runtime = {"runtime": args.planner_runtime, "game_vram_reserve_mib": args.game_vram_reserve_mib,
+               "ctx_len": args.planner_ctx_len}
+    fields.update((key, value) for key, value in runtime.items() if value is not None)
+    return fields
 
 
 def configure_planner(client, args, call=None):
-    """Send the --planner-* options to the server; a legacy server only gets a warning."""
+    """Send the --planner-* and --game-vram-reserve-mib options; a legacy server only gets a warning."""
     from lumine2_client.model.client import ControlPlaneUnavailable
 
     fields = planner_settings(args)
@@ -244,11 +274,21 @@ def configure_planner(client, args, call=None):
             raise ControlPlaneUnavailable("The server does not advertise a live control plane in /health.")
         state = (call or (lambda function, **kwargs: function(**kwargs)))(client.update_planner_config, **fields)
     except ControlPlaneUnavailable as exc:
-        print(f"Warning: --planner-* options ignored: {exc}", flush=True)
+        reserve = " and --game-vram-reserve-mib" if args.game_vram_reserve_mib is not None else ""
+        print(f"Warning: --planner-* options{reserve} ignored: {exc}", flush=True)
         return None
     planner = state.get("planner") if isinstance(state.get("planner"), dict) else {}
     print(f"Next-Gen Planner: enabled={planner.get('enabled')}, preset={planner.get('preset')}, "
           f"model={planner.get('model')}, reasoning_strength={planner.get('reasoning_strength')}", flush=True)
+    from lumine2_client.steer_cli import format_runtime
+    from lumine2_client.steering import summarize_state
+
+    lines = format_runtime(summarize_state(state)["planner"])
+    if lines:
+        print("\n".join(lines), flush=True)
+    elif any(key in fields for key in ("runtime", "game_vram_reserve_mib", "ctx_len")):
+        print("Warning: the server reports no local runtime; --planner-runtime, --game-vram-reserve-mib "
+              "and --planner-ctx-len may have had no effect.", flush=True)
     return state
 
 
