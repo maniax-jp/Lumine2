@@ -14,6 +14,11 @@ from lumine2_client.model.frame_size import DEFAULT_FRAME_SIZE, parse_frame_size
 from lumine2_client.model.interruptible import InterruptibleModel
 from lumine2_client.paths import PROMPT_ROOT
 
+DEFAULT_HUD_HOST = "127.0.0.1"
+DEFAULT_HUD_PORT = 8765
+PLANNER_PRESETS = ("qwen4", "muse_glimmer_1_5", "generic_vlm")
+REASONING_STRENGTHS = ("low", "medium", "high", "xhigh")
+
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
@@ -48,7 +53,47 @@ def parse_args(argv=None):
     parser.add_argument("--stop-on-stdin-close", action="store_true",
                         help="Stop as soon as standard input closes, so that a program which started "
                              "the client (a launcher) can stop it on any system; requires --game")
+    steering = parser.add_argument_group(
+        "live steering", "Change the instruction, pause and resume while the agent plays")
+    steering.add_argument("--instruction-file", type=Path, metavar="PATH",
+                          help="Watch a UTF-8 text file and apply its content as the new instruction "
+                               "whenever it changes during gameplay")
+    steering.add_argument("--web-hud", action="store_true",
+                          help="Serve the local Live Web Steering HUD during gameplay")
+    steering.add_argument("--hud-host", default=DEFAULT_HUD_HOST, metavar="HOST",
+                          help="Address the HUD listens on (default: %(default)s)")
+    steering.add_argument("--hud-port", type=int, default=DEFAULT_HUD_PORT, metavar="PORT",
+                          help="Port the HUD listens on (default: %(default)s)")
+    planner = parser.add_argument_group(
+        "next-gen planner", "Configure the server's planner before the countdown; needs a "
+                            "control-plane server")
+    planner.add_argument("--planner-preset", choices=PLANNER_PRESETS,
+                         help="Enable the planner with this model preset")
+    planner.add_argument("--planner-api-url", metavar="URL",
+                         help="OpenAI-compatible chat completions URL of the planner model")
+    planner.add_argument("--planner-model", metavar="MODEL", help="Planner model name")
+    planner.add_argument("--planner-reasoning-strength", choices=REASONING_STRENGTHS,
+                         help="Planner reasoning effort")
     args = parser.parse_args(argv)
+    from lumine2_client.web_hud import clean_hud_address
+
+    try:
+        args.hud_host = clean_hud_address(args.hud_host, args.hud_port)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.instruction_file is not None and args.instruction_file.is_dir():
+        parser.error("--instruction-file must be a file, not a directory")
+    if args.planner_api_url is not None:
+        from urllib.parse import urlsplit
+
+        args.planner_api_url = args.planner_api_url.strip()
+        url = urlsplit(args.planner_api_url)
+        if url.scheme not in {"http", "https"} or not url.hostname:
+            parser.error("--planner-api-url must be an HTTP or HTTPS URL")
+    if args.planner_model is not None:
+        args.planner_model = args.planner_model.strip()
+        if not args.planner_model:
+            parser.error("--planner-model must not be empty")
     if args.stop_on_stdin_close:
         try:
             args.stop_descriptor = sys.stdin.fileno()
@@ -179,10 +224,49 @@ def build_system_prompt(template, instruction, history_rounds=None):
     return template.replace("<instruction>", instruction)
 
 
+def planner_settings(args):
+    """Planner fields requested on the command line; empty when none was given."""
+    fields = {"preset": args.planner_preset, "api_url": args.planner_api_url, "model": args.planner_model,
+              "reasoning_strength": args.planner_reasoning_strength}
+    fields = {key: value for key, value in fields.items() if value is not None}
+    return {"enabled": True, **fields} if fields else {}
+
+
+def configure_planner(client, args, call=None):
+    """Send the --planner-* options to the server; a legacy server only gets a warning."""
+    from lumine2_client.model.client import ControlPlaneUnavailable
+
+    fields = planner_settings(args)
+    if not fields:
+        return None
+    try:
+        if client.server_control_plane is False:
+            raise ControlPlaneUnavailable("The server does not advertise a live control plane in /health.")
+        state = (call or (lambda function, **kwargs: function(**kwargs)))(client.update_planner_config, **fields)
+    except ControlPlaneUnavailable as exc:
+        print(f"Warning: --planner-* options ignored: {exc}", flush=True)
+        return None
+    planner = state.get("planner") if isinstance(state.get("planner"), dict) else {}
+    print(f"Next-Gen Planner: enabled={planner.get('enabled')}, preset={planner.get('preset')}, "
+          f"model={planner.get('model')}, reasoning_strength={planner.get('reasoning_strength')}", flush=True)
+    return state
+
+
 def run_evaluation(run_loop, argv=None):
     args = parse_args(argv)
     games = list_games()
     select_game(args, games)
+    from lumine2_client.steering import InstructionFileWatcher, LiveSteeringCoordinator
+
+    watcher = None
+    if args.instruction_file is not None:
+        watcher = InstructionFileWatcher(args.instruction_file)
+        # Content already in the file is the starting instruction unless
+        # --instruction names one; only later changes count as updates.
+        initial = watcher.prime()
+        if args.instruction is None and initial:
+            args.instruction = initial
+        print(f"Watching instruction file: {args.instruction_file.resolve()}", flush=True)
     apply_config(args, games)
     print(f"Instruction: {args.instruction}", flush=True)
     print(f"Keys released at batch handoff: {', '.join(sorted(args.handoff_release_keys)) or '(none)'}", flush=True)
@@ -206,11 +290,29 @@ def run_evaluation(run_loop, argv=None):
                 stop_when_closed(args.stop_descriptor, stop.event)
             server_config = stop.call(client.check_server_config, log_path=save_path)
             prompt = load_prompt(args.game, client.mode)
-            system_prompt = build_system_prompt(
-                prompt, args.instruction, server_config.get("reasoning_history_rounds"))
+
+            def rebuild_prompt(instruction):
+                return build_system_prompt(prompt, instruction, server_config.get("reasoning_history_rounds"))
+
+            system_prompt = rebuild_prompt(args.instruction)
             model = InterruptibleModel(client, stop)
             # Reset before the countdown so server setup cannot consume switch time.
             model.reset()
+            if client.server_control_plane:
+                print(f"Live control plane: available (engine backend: {client.engine_backend or 'unknown'}); "
+                      "instruction updates keep server memory.", flush=True)
+            else:
+                print("Live control plane: not offered by this server; instruction updates rebuild "
+                      "the system prompt.", flush=True)
+            configure_planner(client, args, stop.call)
+            steering = LiveSteeringCoordinator(client, args.instruction, system_prompt=system_prompt,
+                                               rebuild_prompt=rebuild_prompt, watcher=watcher)
+            hud = None
+            if args.web_hud:
+                from lumine2_client.web_hud import SteeringHud
+
+                hud = SteeringHud(client, steering, host=args.hud_host, port=args.hud_port).start()
+                print(f"Live Web Steering HUD: {hud.url}", flush=True)
 
             def open_game():
                 return GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
@@ -232,9 +334,13 @@ def run_evaluation(run_loop, argv=None):
                 if game is None:
                     game = open_game()
                 with save_path.open("a", encoding="utf-8") as fout:
-                    run_loop(game, model, args, fout, system_prompt=system_prompt)
+                    run_loop(game, model, args, fout, system_prompt=system_prompt, steering=steering)
             finally:
-                if game is not None:
-                    game.close()
+                try:
+                    if hud is not None:
+                        hud.close()
+                finally:
+                    if game is not None:
+                        game.close()
     except KeyboardInterrupt:
         print("Stopped. Model-controlled keys and mouse buttons released.", flush=True)

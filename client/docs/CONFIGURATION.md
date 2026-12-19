@@ -1,9 +1,9 @@
 <h1 align="center">Client Configuration</h1>
-<p align="center">Connection, game settings, command line and prompts</p>
+<p align="center">Connection, game settings, command line, prompts and live steering</p>
 <p align="center"><strong>English</strong> · <a href="CONFIGURATION.zh-CN.md">简体中文</a></p>
 <p align="center"><a href="../README.md">Client</a> · <a href="INSTALL.md">Installation</a></p>
 
-[A. Connection](#connection) · [B. Game settings](#games) · [C. Command line](#command-line) · [D. Modes](#modes) · [E. Prompts](#prompts)
+[A. Connection](#connection) · [B. Game settings](#games) · [C. Command line](#command-line) · [D. Modes](#modes) · [E. Prompts](#prompts) · [F. Live steering and Next-Gen models](#steering)
 
 <a id="connection"></a>
 
@@ -25,6 +25,8 @@ Use `--model-api-url URL` to select a compatible service for one run. The client
 All three settings accept a server root, a `/v1` root, or a complete `/v1/chat/completions` or `/chat/completions` URL. A mount prefix is preserved. With `https://example.org/lumine/v1/chat/completions` as the endpoint, the client sends health and reset requests to `https://example.org/lumine/health` and `https://example.org/lumine/reset`. The legacy `https://example.org/lumine/chat/completions` URL uses the same health and reset routes.
 
 When `MODEL_API_KEY` is set, the client sends a bearer credential on health, reset, and completion requests. Use the final URL because redirect responses are treated as errors. The client warns when a key is configured for a non-loopback HTTP endpoint. Use HTTPS to protect the credential in transit.
+
+A server started with `CONTROL_API_KEY` requires that token for control writes (`POST /v1/control/*`). Set `LUMINE_CONTROL_API_KEY` to the same value: the client, `lumine2-steer` and the Web HUD then send it on every `/v1/control/*` request. When `LUMINE_CONTROL_API_KEY` is not set, `MODEL_API_KEY` is sent there instead.
 
 <table width="100%" style="display: table; width: 100%; table-layout: fixed;">
   <thead><tr>
@@ -230,6 +232,46 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
       <td valign="top" style="overflow-wrap: anywhere;">Stop, releasing held inputs, as soon as standard input closes. A program that started the client stops it this way on Windows and Linux alike, and the client also stops if that program ends. Requires <code>--game</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">Off</td>
     </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--instruction-file PATH</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Watch a UTF-8 text file and apply its content as the new instruction whenever it changes during gameplay. Content already in the file at startup is the starting instruction unless <code>--instruction</code> is given. See <a href="#steering">live steering</a></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Off</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--web-hud</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Serve the Live Web Steering HUD during gameplay</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Off</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--hud-host HOST</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Address the HUD listens on. The HUD has no login; keep the default unless the network is trusted</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>127.0.0.1</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--hud-port PORT</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Port the HUD listens on</td>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>8765</code></td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-preset</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Enable the server's Next-Gen Planner with a model preset: <code>qwen4</code>, <code>muse_<wbr>glimmer_<wbr>1_<wbr>5</code> or <code>generic_<wbr>vlm</code>. Sent once, before the countdown</td>
+      <td valign="top" style="overflow-wrap: anywhere;">Leave the planner as the server has it</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-api-url URL</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">OpenAI-compatible chat completions URL of the planner model</td>
+      <td valign="top" style="overflow-wrap: anywhere;">The preset's address on the server</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-model MODEL</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Planner model name</td>
+      <td valign="top" style="overflow-wrap: anywhere;">The preset's model</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-reasoning-strength</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Planner reasoning effort: <code>low</code>, <code>medium</code>, <code>high</code> or <code>xhigh</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">The server's setting</td>
+    </tr>
   </tbody>
 </table>
 
@@ -283,3 +325,98 @@ The system prompt has two parts:
 After joining them, `<instruction>` is replaced with the task objective and `<history_rounds>` with the server's `reasoning_history_rounds`.
 
 **Adding or customizing prompts:** To add a new game, copy an existing file in `prompts/games/` to `prompts/games/<game>_en.txt` (or `_cn.txt`) and adapt its controls and gameplay section. We recommend matching the system prompt language to the game's in-game language. You can also freely customize or expand any system prompt—for example, by adding game-specific knowledge, mechanics, tips, or strategies—to steer the agent's behavior and improve its performance.
+
+<a id="steering"></a>
+<a id="next-gen"></a>
+
+## F. Live Steering and Next-Gen Models
+
+You can change the instruction, pause, resume and reconfigure the planner while the agent is playing, without restarting the client.
+
+### What the server must offer
+
+A server with the live control plane reports `"control_plane": true` in `/health` and serves `/v1/control/*`. The client prints which case applies at startup:
+
+| Server | A new instruction is applied by | Server memory |
+|---|---|---|
+| Control plane | `POST /v1/control/instruction`: the server injects the new objective into the next turn | Kept |
+| Legacy (no `/v1/control/*`) | The client rebuilds its system prompt from the game prompt with the new instruction | The server starts a new context for the changed prompt |
+
+Pause, resume and the planner settings need the control plane, with one exception: the Web HUD of a running client can also pause that client when the server is a legacy one.
+
+### Three ways to steer
+
+| Tool | Start it with | Works with a legacy server |
+|---|---|---|
+| Instruction file | `--instruction-file PATH` on the client | Yes |
+| Live Web Steering HUD | `--web-hud` on the client, or `lumine2-steer hud` | Instruction and pause only, and only with `--web-hud` |
+| `lumine2-steer` | A second terminal, or any orchestrator | Only `status` and `set --write-file` |
+
+**Instruction file.** The client checks the file every 250 ms. When its content changes, the trimmed text becomes the instruction. An empty file and a save that does not change the text are ignored. The file must be UTF-8 and at most 4096 characters, and must not contain `<|`, which marks the model's special tokens. The client compares the content itself, so a file replaced by one of the same size and modification time is still noticed.
+
+If the file cannot be used, or the server refuses its text (an HTTP 4xx reply other than 408 and 429), the client prints one warning and does not send that text again; save a corrected instruction to continue. Only failures that may pass are sent again, every 2 seconds: no reply, HTTP 408, 429 or 5xx. An instruction that arrives in the meantime, from the file, the Web HUD or another tool, cancels the one waiting to be sent again.
+
+```powershell
+python run.py --game cyberpunk_2077_en --instruction-file .\instruction.txt
+# in another terminal, at any time:
+Set-Content -Encoding utf8 .\instruction.txt "Enter the shop on the right and buy ammo"
+```
+
+**Live Web Steering HUD.** `--web-hud` serves a control panel at `http://127.0.0.1:8765/` for as long as the client runs. It shows the engine backend, the active objective, the planner's sub-goal and the stuck detector. It has a Pause/Resume button, a planner preset selector, a `reasoning_strength` selector and an instruction box: `Ctrl+Enter` sends the text, and the chips below it send an earlier instruction again. Labels are in Japanese and English. The page uses only the Python standard library and talks only to the client, which forwards to the model server.
+
+The HUD has no login. It listens on `127.0.0.1` by default. If you set `--hud-host` to another address, anyone who can reach it can steer the agent.
+
+On every address, the HUD refuses requests from other web pages and checks the `Host` header of each request, so that another site cannot reach it by pointing its own domain at this computer (DNS rebinding). It answers to `localhost` and loopback addresses, and to the name or address given with `--hud-host`. With `--hud-host 0.0.0.0` (or `::`) it answers to any IP address but to no other name: open it as `http://<IP address>:8765/`, or pass the name you want to use as `--hud-host`. Bearer tokens and URL query strings are removed from server error text before the page shows it.
+
+The planner presets in the HUD send these settings:
+
+| HUD preset | Planner setting |
+|---|---|
+| SASH Only | `enabled: false` |
+| Hybrid: SASH + Qwen4-35B-A3B | `enabled: true`, `preset: qwen4` |
+| Hybrid: SASH + MuseGlimmer 1.5 | `enabled: true`, `preset: muse_glimmer_1_5` |
+| Direct VLM | `enabled: true`, `preset: generic_vlm` |
+
+The engine backend itself (`sash`, `hybrid` or `nextgen_vlm`) is chosen when the server starts and cannot be changed from the client.
+
+**`lumine2-steer`.** Installed with the client; `python steer.py` is the same program. It reads the server address from `--server-url`, then `MODEL_API_URL`, then `MODEL_BASE_URL`, then `http://127.0.0.1:8000`. Its bearer token is `LUMINE_CONTROL_API_KEY` when that is set, otherwise `MODEL_API_KEY`.
+
+```powershell
+lumine2-steer status
+lumine2-steer set "右の建物に入ってアイテムを回収して"
+lumine2-steer pause
+lumine2-steer resume
+lumine2-steer planner --enable --preset muse_glimmer_1_5 --reasoning-strength high
+```
+
+| Command | Options | Effect |
+|---|---|---|
+| `status` | | Engine backend, instruction and its version, pause state, planner preset, model and sub-goal, stuck detector |
+| `set "<instruction>"` | `--no-force-thinking`, `--reset-session`, `--source NAME`, `--write-file PATH` | Set the instruction now, in any language. `--write-file` writes the text to a file watched with `--instruction-file` instead of calling the server |
+| `pause` / `resume` | `resume --force-thinking` | Pause or resume the agent |
+| `planner` | `--enable` / `--disable`, `--preset`, `--model`, `--api-url`, `--interval-steps`, `--reasoning-strength`, `--trigger-now` | Change the planner; with no option, show it |
+| `hud` | `--hud-host`, `--hud-port` | Serve the Web HUD without a game client. Both options are checked as on the client |
+
+Every command accepts `--server-url URL` and `--json` (print the server's reply). The exit code is `0` on success, `1` on an error and `3` when the server has no control plane.
+
+### Pausing
+
+While paused, the client finishes the action batch in progress, releases every key and mouse button the model holds, and sends no further frames. Screen capture stays open, so resuming continues at once with a fresh frame. A pause set by any tool is seen by the client: on the reply to its next frame, or at once when it comes from that client's own Web HUD.
+
+A pause, a resume and every new instruction start a new steering generation. Replies and actions from an earlier generation are discarded (`"action_status": "discarded"` with `"discard_reason": "steering_generation"` in the log), and a batch that was running when the change arrived keeps no key held for its successor. The next action always comes from a frame captured after the change. A reply that was already on its way when the client paused, resumed or changed the instruction cannot undo that change: the client ignores control state from any request that began before its own latest control request was answered.
+
+### Next-Gen models
+
+The Next-Gen Planner is a second, larger vision-language model on the server. It breaks a high-level instruction into short sub-goals for the Lumine2 action model. The model runs on the server; the client only selects and configures it.
+
+| Preset | Models | Notes |
+|---|---|---|
+| `qwen4` | `Qwen/Qwen4-35B-A3B-FP8`, `Qwen/Qwen4-35B-A3B`, `qwen4-max` | |
+| `muse_glimmer_1_5` | `meta-models/Muse-Glimmer-1.5-30B`, `meta-models/Muse-Glimmer-30B` | Uses `reasoning_strength`: `low`, `medium`, `high` or `xhigh` |
+| `generic_vlm` | Any OpenAI-compatible vision-language endpoint | Give `--planner-api-url` and `--planner-model` |
+
+Set the planner at startup with the `--planner-*` arguments, or at any time with `lumine2-steer planner` or the Web HUD. With a legacy server the `--planner-*` arguments are ignored with a warning.
+
+### What is logged
+
+Each change is printed in the client terminal as a `[Steering]` line. It is also stored as `steering_events` in the JSONL record of the first step that follows it, with the instruction, its source, how it was applied and the time.

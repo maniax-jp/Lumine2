@@ -100,6 +100,7 @@ Only explicitly profiled `continuous` movement keys can stay held after the last
 | Install, connect, start and stop | [Five-step installation guide](docs/INSTALL.md) |
 | Set the server address, task and keys | [Connection](docs/CONFIGURATION.md#connection) · [Game settings](docs/CONFIGURATION.md#games) |
 | Look up all startup options | [Command-line arguments](docs/CONFIGURATION.md#command-line) |
+| Change the instruction, pause or switch the planner during gameplay | [Live steering and Next-Gen models](docs/CONFIGURATION.md#steering) |
 | Understand Reasoning / Instant or add a game | [Modes](docs/CONFIGURATION.md#modes) · [Prompts](docs/CONFIGURATION.md#prompts) |
 | Inspect focus handling, retries and logs | [Runtime notes](docs/INSTALL.md#step-4) · [Logs](docs/INSTALL.md#step-5) |
 
@@ -120,8 +121,11 @@ client/
 │   ├── paths.py              Configuration and resource paths
 │   ├── config.py             Read, validate and apply config.json
 │   ├── step_log.py           Asynchronous JSONL logging
+│   ├── steering.py           Instruction file watcher and live steering coordinator
+│   ├── steer_cli.py          lumine2-steer: status, set, pause, resume, planner and hud
+│   ├── web_hud.py            Live Web Steering HUD and its JSON proxy
 │   ├── model/
-│   │   ├── client.py         HTTP, server validation, history cache and connection cleanup
+│   │   ├── client.py         HTTP, server validation, control plane, history cache and connection cleanup
 │   │   ├── inference.py      Frame encoding, single-step inference, results and interruptions
 │   │   ├── interruptible.py  Interruptible client wrapper; resets once at startup
 │   │   └── action_protocol.py  Action parsing, mouse splitting, key mapping and timing constants
@@ -138,10 +142,11 @@ client/
 ├── config.json       User configuration
 ├── docs/             Installation and configuration
 ├── tests/            Package and installer tests
-└── run.py            Python command-line entry
+├── run.py            Python command-line entry
+└── steer.py          Live steering command-line entry
 ```
 
-Dependencies flow from `run` → `cli` → `config` / `model` / `env`. `lumine2_client/model/action_protocol.py` is shared by `run`, `cli`, `config` and `model`, and defines the prompt-aligned `OBS_FPS`, `ACTION_FPS` and `NUM_CHUNK` timing constants. `env` does not depend on the other project modules; `env/__init__.py` selects the Windows or Linux backend. `game_env.py` includes the high-precision `ActionTimer`.
+Dependencies flow from `run` → `cli` → `config` / `model` / `env`. `steering` depends only on `model`; `web_hud` and `steer_cli` depend on `steering` and `model`. `lumine2_client/model/action_protocol.py` is shared by `run`, `cli`, `config` and `model`, and defines the prompt-aligned `OBS_FPS`, `ACTION_FPS` and `NUM_CHUNK` timing constants. `env` does not depend on the other project modules; `env/__init__.py` selects the Windows or Linux backend. `game_env.py` includes the high-precision `ActionTimer`.
 
 After restructuring the package or changing its command entry point, rerun `python -m pip install -e .`.
 

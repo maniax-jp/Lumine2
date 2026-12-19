@@ -33,7 +33,13 @@ class RetryBackoff:
 
 
 def _execute_batch(game, action, timing, release_keys, next_response=None, *, continuity=None,
-                   next_requested_at=0.0, predicted_latency=0.0):
+                   next_requested_at=0.0, predicted_latency=0.0, obsolete=None):
+    """Run one batch on the action worker.
+
+    obsolete() turns true once live steering has paused or changed the
+    instruction since this batch was inferred. The batch then keeps no input
+    for a successor: that reply is from before the change as well.
+    """
     def successor_ready():
         game._check_realtime_input()
         # While the next batch is still being inferred, release_keys (movement,
@@ -93,6 +99,19 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
 
         handoff = adaptive_handoff
 
+    if obsolete is not None:
+        current_handoff = handoff
+
+        def handoff():
+            if obsolete():
+                timing["action_handoff_invalidated"] = "steering_generation"
+                return False
+            kept = current_handoff()
+            if kept and obsolete():  # the change arrived during the handoff wait
+                timing["action_handoff_invalidated"] = "steering_generation"
+                return False
+            return kept
+
     timing.update(action_started_at_unix=time.time(), action_started_monotonic=time.perf_counter(),
                   action_target_duration_ms=len(action) * game.action_duration * 1000)
     try:
@@ -101,13 +120,19 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
         timing.update(action_finished_at_unix=time.time(), action_finished_monotonic=time.perf_counter())
 
 
-def run_loop(game, model_client, args, fout, *, system_prompt):
+def run_loop(game, model_client, args, fout, *, system_prompt, steering=None):
     from lumine2_client.env.action_continuity import ActionContinuity, ContinuitySettings, LatencyEstimate
     from lumine2_client.env.mouse_guard import UserMouseGuard
     from lumine2_client.model.action_protocol import parse_output
     from lumine2_client.model.inference import infer_action, error_details, process_frame, cancelled_record
+    from lumine2_client.steering import LiveSteeringCoordinator, describe_event
 
-    instruction = args.instruction
+    if steering is None:
+        # No steering options: still follow a pause or a new instruction that an
+        # external tool sends to a control-plane server.
+        steering = LiveSteeringCoordinator(getattr(model_client, "client", model_client),
+                                           args.instruction, system_prompt=system_prompt)
+    steering_events = []
     user_mouse_pause_secs = max(0.0, float(getattr(args, "user_mouse_pause_ms", 0.0)) / 1000.0)
     settings = getattr(args, "action_continuity", ContinuitySettings())
     continuity = ActionContinuity(settings, args.action_profile) if settings.mode == "adaptive" else None
@@ -118,6 +143,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
     action_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-action")
     logger = StepLogger(fout)
     pending = executing = queued = None
+    # steering.steering_generation at the time each was captured. Work from an
+    # earlier generation predates a pause or a new instruction and is dropped.
+    pending_generation = queued_generation = None
     active_record = None
     active_timing = {}
     records = deque()
@@ -141,15 +169,23 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, requested_at
+        nonlocal requests, requested_at, pending_generation
         game._check_stop()
+        # Read before the frame is taken: a change that lands in between makes
+        # this request obsolete, never the other way round.
+        pending_generation = steering.steering_generation
         obs, metadata = game.observe()
         if continuity is not None:
             requested_at = time.monotonic()
+        instruction, prompt = steering.request_context()
         observations[requests] = dict(metadata, request_queued_at_unix=time.time(), instruction=instruction)
+        if steering_events:
+            # Logged with the first observation that follows the change.
+            observations[requests]["steering_events"] = list(steering_events)
+            steering_events.clear()
         future = inference_executor.submit(
             infer_action, model_client, obs,
-            instruction, {"role": "system", "content": system_prompt},
+            instruction, {"role": "system", "content": prompt},
             requests, process_frame, parse_output,
         )
         requests += 1
@@ -191,21 +227,35 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
         records.append(record)
         return thought, action, record
 
+    def discard_obsolete(record):
+        record.update(action_status="discarded", discard_reason="steering_generation")
+
     try:
         model_client.reset()
         game.reset()
+        steering.start()
         with UserMouseGuard(pause_seconds=user_mouse_pause_secs) as mouse_guard:
-            mouse_paused = False
-            pending = submit_observation()
+            mouse_paused = steering_paused = False
+            if not steering.paused:
+                pending = submit_observation()
             while True:
                 game._check_stop()
                 logger.check()
-                if mouse_guard.is_paused():
-                    if not mouse_paused:
-                        mouse_paused = True
-                        pause_ms = int(round(user_mouse_pause_secs * 1000))
-                        print(f"[Paused: user mouse takeover ({pause_ms}ms idle wait)] "
-                              "Releasing inputs until clear...", flush=True)
+                steering.observe_completion(getattr(model_client, "last_control_state", None))
+                for event in steering.drain_events():
+                    print(describe_event(event), flush=True)
+                    steering_events.append(event)
+                if mouse_guard.is_paused() or steering.paused:
+                    if mouse_guard.is_paused():
+                        if not mouse_paused:
+                            mouse_paused = True
+                            pause_ms = int(round(user_mouse_pause_secs * 1000))
+                            print(f"[Paused: user mouse takeover ({pause_ms}ms idle wait)] "
+                                  "Releasing inputs until clear...", flush=True)
+                    elif not steering_paused:
+                        steering_paused = True
+                        print("[Paused: live steering] Releasing inputs; capture stays open until resume.",
+                              flush=True)
                     if executing is not None:
                         wait((executing,), timeout=0.3)
                         if executing.done():
@@ -213,7 +263,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                             executing = None
                             active_record = None
                     if executing is None:
-                        game._execute_no_op_action()
+                        # The action worker is idle, so nothing can press a key
+                        # again behind this release. The capture session stays open.
+                        game._release_keys(set(game.active_keys))
                     if queued is not None:
                         _, qrec = queued
                         qrec["action_status"] = "discarded"
@@ -225,14 +277,22 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     flush_records()
                     game._wait(0.02)
                     continue
-                elif mouse_paused:
+                if mouse_paused:
                     mouse_paused = False
                     print("[Resumed] User mouse idle; resuming control.", flush=True)
+                if steering_paused:
+                    steering_paused = False
+                    print("[Resumed: live steering] Resuming control.", flush=True)
 
                 if executing is not None and executing.done():
                     collect_action()
                     executing = None
                     active_record = None
+
+                if queued is not None and queued_generation != steering.steering_generation:
+                    # Inferred before a pause or a new instruction: never dispatched.
+                    discard_obsolete(queued[1])
+                    queued = None
 
                 if pending is not None and pending.done():
                     _, action, record = collect_response(pending)
@@ -241,8 +301,13 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     if "error" not in record and action:
                         invalid_actions = 0
                         retry.reset()
-                        record["action_status"] = "queued"
-                        queued = (action, record)
+                        if pending_generation != steering.steering_generation:
+                            # The frame behind this reply predates a pause or a new
+                            # instruction. The next action needs a fresh frame.
+                            discard_obsolete(record)
+                        else:
+                            record["action_status"] = "queued"
+                            queued, queued_generation = (action, record), pending_generation
                     else:
                         invalid_output = ("error" not in record or
                                           (record.get("error_phase") == "parse"
@@ -293,7 +358,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                                 recovery_record["context_recovery_status"] = "completed"
                                 recovery_record = None
                                 invalid_actions = 0
-                                instruction = args.instruction
+                                steering.on_session_reset()
                                 retry.reset()
                                 print("Model context reset; capturing a new frame and continuing.", flush=True)
                             finally:
@@ -308,8 +373,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
                     active_timing = {}
                     handoff = {} if latency is None else dict(continuity=continuity, next_requested_at=requested_at,
                                                              predicted_latency=latency.seconds)
-                    executing = action_executor.submit(_execute_batch, game, action, active_timing,
-                                                        args.handoff_release_keys, pending, **handoff)
+                    executing = action_executor.submit(
+                        _execute_batch, game, action, active_timing, args.handoff_release_keys, pending,
+                        obsolete=lambda generation=queued_generation: generation != steering.steering_generation,
+                        **handoff)
                     active_record["action_status"] = "executing"
 
                 flush_records()
@@ -330,6 +397,7 @@ def run_loop(game, model_client, args, fout, *, system_prompt):
         # Both workers share this event. Never release keys on the coordinator
         # while the action worker can still press them.
         game.stop_event.set()
+        steering.stop()
         if pending is not None:
             pending.cancel()
         action_executor.shutdown(wait=True, cancel_futures=True)
