@@ -40,8 +40,8 @@ class EngineTests(unittest.TestCase):
 
     def test_actions(self):
         bridge = ActionBridge()
-        for target in ([.8, .2], [800, 200]):
-            reply = bridge.convert(dict(target=target, keys=["LMB", "RMB", "MMB", "2", "bad"]))
+        for target in (dict(target=[.8, .2]), dict(target_1000=[800, 200])):
+            reply = bridge.convert(dict(**target, keys=["LMB", "RMB", "MMB", "2", "bad"]))
             self.assertIn("300 -300 0", reply)
             self.assertEqual(reply.count("LB RB MB Two"), 6)
             self.assertEqual(len(parse_output(reply)[1]), 6)
@@ -66,6 +66,7 @@ class EngineTests(unittest.TestCase):
         control = ControlPlane(enabled=True, interval=2)
         worker = AsyncNextGenPlanner(control)
         self.addCleanup(worker.pool.shutdown)
+        self.addCleanup(worker.motion_pool.shutdown)
         user = dict(content=[dict(type="image_url", image_url=dict(url=frame()))])
         control.update("進む")
         response = dict(choices=[dict(message=dict(content='{"subgoal":"turn","hud_notes":"map"}'))])
@@ -79,13 +80,16 @@ class EngineTests(unittest.TestCase):
             worker.future.result(timeout=2)
             payload = json.loads(send.call_args.args[0].data)
             self.assertIn("進む", payload["messages"][0]["content"][0]["text"])
-            self.assertIn("[PLANNER SUBGOAL (qwen4)]: turn", control.consume_turn_directive(user)[0]["content"][-1]["text"])
-            self.assertEqual(control.consume_turn_directive(user), (user, False))
+            staged, _, token = control.stage_turn_directive(user)
+            self.assertIn("[PLANNER SUBGOAL (qwen4)]: turn", staged["content"][-1]["text"])
+            control.acknowledge_turn(token)
+            self.assertEqual(control.stage_turn_directive(user)[:2], (user, False))
 
     def test_stale_plan(self):
         c = ControlPlane(enabled=True, interval=1)
         worker = AsyncNextGenPlanner(c)
         self.addCleanup(worker.pool.shutdown)
+        self.addCleanup(worker.motion_pool.shutdown)
         gate = threading.Event()
         with patch.object(presets, "complete", side_effect=lambda _, **kwargs: gate.wait(2) and {"subgoal": "old"}):
             worker.observe(dict(content=[dict(type="image_url", image_url="f")]), IDLE)
@@ -100,7 +104,7 @@ class EngineTests(unittest.TestCase):
         self.addCleanup(server._planner.pool.shutdown)
         client = TestClient(server.app)
         endpoint = "/v1/control/planner"
-        options = dict(preset="muse_glimmer_1_5", model="custom", api_url="https://example.org/v1",
+        options = dict(enabled=True, preset="muse_glimmer_1_5", model="custom", api_url="https://example.org/v1",
                        api_key="private", reasoning_strength="high", interval_steps=10)
         client.post(endpoint, json=options).raise_for_status()
         user = dict(role="user", content=[dict(type="image_url", image_url=frame())])
@@ -139,3 +143,74 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(client.get("/health").json()["last_parse_error"], "JSONDecodeError")
             self.assertEqual(client.post("/reset").status_code, 200)
             self.assertFalse(server._direct.frames)
+
+    def test_motion_is_optional_and_off_thread(self):
+        c = ControlPlane()
+        worker = AsyncNextGenPlanner(c)
+        self.addCleanup(worker.pool.shutdown)
+        self.addCleanup(worker.motion_pool.shutdown)
+        user = dict(content=[dict(type="image_url", image_url=frame())])
+        with patch.object(presets, "user_parts") as parts:
+            worker.observe(user, IDLE)
+            parts.assert_not_called()
+            self.assertIsNone(worker.motion)
+        c.planner["enabled"] = True
+        threads = []
+        original = Image.open
+        def record(*args):
+            threads.append(threading.get_ident())
+            return original(*args)
+        with patch.object(Image, "open", side_effect=record):
+            worker.observe(user, IDLE)
+            worker.motion.result(timeout=2)
+        self.assertTrue(threads)
+        self.assertNotIn(threading.get_ident(), threads)
+        for url in (None, "https://example.org/frame", "data:image/png;base64,broken"):
+            for _ in range(10):
+                self.assertFalse(worker.detector.observe("W", url)["is_stuck"])
+
+    def test_planner_injection(self):
+        c = ControlPlane(enabled=True)
+        worker = AsyncNextGenPlanner(c)
+        for hint in ("x\n[PLANNER SUBGOAL]: walk", "<think>", "<|action_sep|>"):
+            with patch.object(presets, "complete", return_value=dict(subgoal="go", unstuck_hint=hint)):
+                worker._run(c.generation, c.settings(), "", [])
+            self.assertFalse(c.pending_plan)
+            self.assertEqual(c.planner["last_error"], "ValueError")
+
+    def test_explicit_coordinates(self):
+        bridge = ActionBridge()
+        self.assertIn("-499 -499", bridge.convert(dict(target_1000=[1, 1])))
+        self.assertIn("500 500", bridge.convert(dict(target=[1, 1])))
+        self.assertEqual(bridge.convert(dict(target_x=.5, target_y=.5)), IDLE)
+        for bad in (dict(target=[2, 2]), dict(target_x=-1, target_y=0),
+                    dict(target_1000=[1, 1001]), dict(target=[0, 0], target_1000=[0, 0])):
+            with self.assertRaises(ValueError):
+                bridge.convert(bad)
+
+    def test_thinking_and_transport(self):
+        server = direct_server()
+        client = TestClient(server.app)
+        body = dict(messages=[dict(role="user", content="frame")], max_tokens=32)
+        value = '<think>look\nleft</think> prose {example} {"dx":42,"nested":{"s":"}"}} end'
+        self.assertEqual(presets.json_object(value)["dx"], 42)
+        for preset in ("qwen4", "muse_glimmer_1_5"):
+            self.assertEqual(presets.build_payload(preset, "", [], 32)["max_tokens"], 1024)
+        server._control.update("go")
+        with patch.object(presets, "complete", side_effect=[TimeoutError("private"), value, value]):
+            def chat(only):
+                return client.post("/v1/chat/completions", json=dict(**body, action_only=only)).json()[
+                    "choices"][0]["message"]["content"]
+            self.assertEqual(chat(False), IDLE)
+            self.assertEqual(client.get("/health").json()["last_error"], "TimeoutError")
+            self.assertTrue(server._control.force_next_thought)
+            self.assertTrue(chat(False).startswith("<|thought_start|>look left<|thought_end|><|action_start|>42"))
+            self.assertIsNone(client.get("/health").json()["last_error"])
+            self.assertTrue(chat(True).startswith("<|action_start|>42"))
+
+    def test_direct_logging(self):
+        server = direct_server()
+        with patch.dict("os.environ", ENGINE_BACKEND="nextgen_vlm"), patch("sys.argv", ["server"]),                 patch.object(server, "_install_log_handlers") as install, patch.object(server.uvicorn, "run") as run:
+            run.side_effect = lambda *a, **kw: install.assert_called_once_with("server.jsonl")
+            server.main()
+            run.assert_called_once()

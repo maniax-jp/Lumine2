@@ -1,17 +1,33 @@
 """Live objectives share a short lock with planner publication, never network I/O."""
+import secrets
 import threading
 import time
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import replace
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from sash import config
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException, Request
 
 from .nextgen.stuck_detector import StuckDetector
-from .nextgen.presets import MODELS, VLMSettings
+from .nextgen.presets import MODELS, VLMSettings, clean_text
+
+
+class TurnToken(NamedTuple):
+    generation: int
+    subgoal_version: int
+    force_version: int
+
+
+def public_url(url):
+    try:
+        parsed = urlsplit(url)
+        return parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+    except ValueError:
+        return ""
 
 
 class ControlPlane:
@@ -29,6 +45,7 @@ class ControlPlane:
                             running=False, last_error=None, subgoal_version=0,
                             last_updated_at=None, last_latency_ms=None)
         self.generation = 0
+        self.force_version = 0
         self.stuck_detector = StuckDetector().snapshot()
         self.clear_plan()
 
@@ -55,7 +72,7 @@ class ControlPlane:
                         instruction_updated_at=self.instruction_updated_at,
                         pending_directive=self.pending_directive, force_next_thought=self.force_next_thought,
                         instruction_history=[dict(i) for i in self.instruction_history],
-                        planner=dict(self.planner, model=settings.model_name, api_url=settings.api_url,
+                        planner=dict(self.planner, model=settings.model_name, api_url=public_url(settings.api_url),
                                      reasoning_strength=settings.reasoning_strength, inflight=self.planner["running"]),
                         stuck_detector=self.stuck_detector.copy())
 
@@ -71,8 +88,11 @@ class ControlPlane:
                 version=self.instruction_version, timestamp=self.instruction_updated_at,
                 reset_session=reset_session, updated_at=self.instruction_updated_at))
 
-    def consume_turn_directive(self, user, directive="", force=False, action_only=False):
+    def stage_turn_directive(self, user, directive="", force=False, action_only=False):
         with self.lock:
+            if action_only:
+                return user, False, None
+            token = TurnToken(self.generation, self.planner["subgoal_version"], self.force_version)
             parts = []
             if self.pending_directive:
                 parts.append(f"[LIVE OBJECTIVE UPDATE v{self.instruction_version}]: {self.pending_directive}")
@@ -80,24 +100,36 @@ class ControlPlane:
                 plan = self.planner
                 parts.append(f"[PLANNER SUBGOAL ({plan['preset']})]: {plan['active_subgoal']}")
                 if plan["unstuck_hint"]:
-                    parts.append(plan["unstuck_hint"])
-            if directive and not action_only:
+                    parts.append(f"[PLANNER UNSTUCK HINT]: {plan['unstuck_hint']}")
+            if directive:
                 parts.append(directive)
-            think = not action_only and (force or self.force_next_thought)
-            self.pending_directive = None
-            self.pending_plan = self.force_next_thought = False
+            think = force or self.force_next_thought
             if parts:
                 content = user["content"]
                 if isinstance(content, str):
                     content = [{"type": "text", "text": content}]
                 user = dict(user, content=[*content, {"type": "text", "text": "\n".join(parts)}])
-            return user, think
+            return user, think, token
+
+    def acknowledge_turn(self, token: TurnToken | None):
+        with self.lock:
+            if token is None or token.generation != self.generation:
+                return
+            self.pending_directive = None
+            if token.subgoal_version == self.planner["subgoal_version"]:
+                self.pending_plan = False
+            if token.force_version == self.force_version:
+                self.force_next_thought = False
 
 
 def checked_text(value, name):
-    if not isinstance(value, str) or not 0 < len(value.strip()) <= 4096 or "<|" in value:
+    try:
+        value = clean_text(value)
+    except ValueError:
+        raise HTTPException(400, f"Invalid {name}") from None
+    if not 0 < len(value) <= 4096:
         raise HTTPException(400, f"Invalid {name}")
-    return value.strip()
+    return value
 
 
 def checked_bool(value):
@@ -107,11 +139,20 @@ def checked_bool(value):
 
 
 def install_routes(app, control, worker, reset_context):
+    def authorize(request: Request):
+        key = config.get_str("CONTROL_API_KEY")
+        if not key:
+            return False
+        header = request.headers.get("authorization", "")
+        if not secrets.compare_digest(header.encode(), f"Bearer {key}".encode()):
+            raise HTTPException(401, "Invalid control token", headers={"WWW-Authenticate": "Bearer"})
+        return True
+
     @app.get("/v1/control/state")
     def state():
         return control.snapshot()
 
-    @app.post("/v1/control/instruction")
+    @app.post("/v1/control/instruction", dependencies=[Depends(authorize)])
     def instruction(body: dict):
         text = checked_text(body.get("instruction"), "instruction")
         source = checked_text(body.get("source", "api"), "source")
@@ -122,19 +163,20 @@ def install_routes(app, control, worker, reset_context):
             worker.trigger()
             return control.snapshot()
 
-    @app.post("/v1/control/pause")
+    @app.post("/v1/control/pause", dependencies=[Depends(authorize)])
     def pause(body: dict | None = None):
         with control.lock:
             control.paused = True
             return control.snapshot()
 
-    @app.post("/v1/control/resume")
+    @app.post("/v1/control/resume", dependencies=[Depends(authorize)])
     def resume(body: dict | None = None):
         body = body or {}
         force = checked_bool(body.get("force_thinking", False))
         next_thought = checked_bool(body.get("force_next_thought", False))
         with control.lock:
             if force or next_thought:
+                control.force_version += 1
                 control.force_next_thought = True
             control.paused = False
             return control.snapshot()
@@ -144,7 +186,10 @@ def install_routes(app, control, worker, reset_context):
         return control.snapshot()["planner"]
 
     @app.post("/v1/control/planner")
-    def configure(body: dict):
+    def configure(body: dict, request: Request, authenticated=Depends(authorize)):
+        if not authenticated and ("api_url" in body or "api_key" in body):
+            if not request.client or request.client.host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+                raise HTTPException(403, "Endpoint changes require loopback or control authentication")
         with control.lock:
             plan = control.planner
             enabled = checked_bool(body.get("enabled", plan["enabled"]))

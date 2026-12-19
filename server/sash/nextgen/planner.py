@@ -1,4 +1,5 @@
 """Single-flight planner. Coalesce triggers while the upstream model is busy."""
+import logging
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,8 @@ class AsyncNextGenPlanner:
     def __init__(self, control):
         self.control = control
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="planner")
+        self.motion_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="motion")
+        self.motion = None
         self.frames = deque(maxlen=6)
         self.thoughts = deque(maxlen=4)
         self.reset()
@@ -26,28 +29,42 @@ class AsyncNextGenPlanner:
             self.detector = StuckDetector()
             self.control.stuck_detector = self.detector.snapshot()
             self.control.clear_plan()
+            self.control.force_next_thought = bool(self.control.active_instruction)
             self.control.pending_directive = self.control.active_instruction or None
 
     def observe(self, user, reply, system=""):
-        text, urls = presets.user_parts(user)
-        thought, _, action = reply.partition(ACTION_START)
         c = self.control
         with c.lock:
+            if not c.planner["enabled"]:
+                return
+            text, urls = presets.user_parts(user)
+            thought, _, action = reply.partition(ACTION_START)
             self.steps += 1
             self.context = system or text or self.context
             if urls:
                 self.frames.append((time.monotonic(), urls[-1]))
             if thought:
                 self.thoughts.append(thought[:512])
-            detector = self.detector
-        snapshot = detector.observe(action, urls[-1] if urls else None)
-        with c.lock:
-            if detector is not self.detector:
-                return
-            newly_stuck = snapshot["is_stuck"] and not c.stuck_detector["is_stuck"]
-            c.stuck_detector = snapshot
-            if self.pending or newly_stuck or self.steps % c.planner["interval_steps"] == 0:
+            # Keep at most one image in flight, even if decoding falls behind.
+            if self.motion is None or self.motion.done():
+                self.motion = self.motion_pool.submit(
+                    self._motion, self.detector, action, urls[-1] if urls else None)
+            if self.pending or self.steps % c.planner["interval_steps"] == 0:
                 self.trigger()
+
+    def _motion(self, detector, action, url):
+        c = self.control
+        try:
+            snapshot = detector.observe(action, url)
+            with c.lock:
+                if detector is not self.detector or not c.planner["enabled"]:
+                    return
+                newly_stuck = snapshot["is_stuck"] and not c.stuck_detector["is_stuck"]
+                c.stuck_detector = snapshot
+                if newly_stuck:
+                    self.trigger()
+        except Exception:
+            logging.exception("Planner motion observation failed")
 
     def trigger(self):
         c = self.control
@@ -68,9 +85,9 @@ class AsyncNextGenPlanner:
         started = time.monotonic()
         try:
             obj = presets.json_object(settings.request(prompt, frames))
-            result = {key: obj.get(key, "").strip()[:1024]
+            result = {key: presets.clean_text(obj.get(key, ""))[:1024]
                       for key in ("subgoal", "hud_notes", "unstuck_hint")}
-            if not result["subgoal"] or any("<|" in value for value in result.values()):
+            if not result["subgoal"]:
                 raise ValueError("Invalid plan")
             result["active_subgoal"] = result.pop("subgoal")
             result["last_error"] = None

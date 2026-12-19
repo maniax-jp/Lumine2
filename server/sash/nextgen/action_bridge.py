@@ -36,14 +36,19 @@ class ActionBridge:
             reply = value.strip().removesuffix(IM_END)
         else:
             obj = json_object(value)
-            if not obj.keys() & {"keys", "slices", "target", "target_x", "dx", "dy", "wheel"}:
+            if not obj.keys() & {"keys", "slices", "target", "target_x", "target_1000", "dx", "dy", "wheel"}:
                 raise ValueError("Missing action")
             dx, dy = obj.get("dx", 0), obj.get("dy", 0)
-            if "target" in obj or "target_x" in obj:
-                x, y = map(_number, obj.get("target", [obj.get("target_x"), obj.get("target_y")]))
-                if min(x, y) < 0 or max(x, y) > 1000:
+            targets = obj.keys() & {"target", "target_1000"}
+            separate = "target_x" in obj or "target_y" in obj
+            if len(targets) + separate > 1:
+                raise ValueError("Conflicting targets")
+            if targets or separate:
+                coords = [obj.get("target_x"), obj.get("target_y")] if separate else obj[next(iter(targets))]
+                x, y = map(_number, coords)
+                scale = 1000 if "target_1000" in obj else 1
+                if min(x, y) < 0 or max(x, y) > scale:
                     raise ValueError("Target outside screen")
-                scale = 1000 if max(x, y) > 1 else 1
                 dx, dy = ((v / scale - .5) * self.gain for v in (x, y))
             wheel = _bounded(obj.get("wheel", 0), MAX_WHEEL_DELTA)
             slices = obj.get("slices", [obj.get("keys", [])] * 6)

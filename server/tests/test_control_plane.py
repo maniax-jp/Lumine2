@@ -84,7 +84,8 @@ class ControlTests(unittest.TestCase):
             state = self.client.post(self.path+"resume", json=body).json()
             self.assertFalse(state["paused"])
             self.assertIs(state["force_next_thought"], bool(body))
-            self.server._control.consume_turn_directive({})
+            control = self.server._control
+            control.acknowledge_turn(control.stage_turn_directive({})[2])
 
     def test_planner_contract(self):
         url = self.path+"planner"
@@ -190,8 +191,15 @@ class ControlTests(unittest.TestCase):
 
         s._prefill_and_decode = Mock(side_effect=decode)
         self.client.post(self.path+"instruction", json={"instruction": "go"})
+        with patch.object(s, "_handle_chat", side_effect=RuntimeError("decode failed")):
+            failed = self.client.post(self.chat, json=dict(messages=self.messages, stream=True))
+            self.assertIn("decode failed", failed.text)
+            self.assertEqual(s._control.pending_directive, "go")
+            self.assertTrue(s._control.force_next_thought)
         result = self.client.post(self.chat, json=dict(messages=self.messages, stream=True))
         self.assertIn(IDLE, result.text)
+        self.assertIsNone(s._control.pending_directive)
+        self.assertFalse(s._control.force_next_thought)
         s._do_reset.assert_not_called()
         self.assertEqual(state.system_prefix, 5)
         self.assertEqual(state.turn_kv_counts, [7, 4])
@@ -206,3 +214,91 @@ class ControlTests(unittest.TestCase):
         s._drain_pending_context_compact_locked.assert_called_once()
         s._do_reset.assert_called_once_with(source="control_instruction")
         self.assertEqual(state["pending_directive"], "stop")
+
+    def test_failed_and_action_only_turns_preserve_queue(self):
+        c = self.server._control
+        c.update("go")
+        c.planner.update(active_subgoal="turn", unstuck_hint="jump")
+        c.pending_plan = True
+        with patch.object(self.server._direct, "turn", side_effect=[IDLE, RuntimeError(), IDLE]) as turn:
+            self.client.post(self.chat, json=dict(messages=self.messages, action_only=True))
+            self.assertEqual(turn.call_args.args[1], self.messages[-1])
+            self.assertFalse(turn.call_args.args[3])
+            with self.assertRaises(RuntimeError):
+                self.client.post(self.chat, json=dict(messages=self.messages))
+            self.assertTrue(c.force_next_thought and c.pending_plan and c.pending_directive)
+            self.client.post(self.chat, json=dict(messages=self.messages))
+            self.assertIn("[PLANNER UNSTUCK HINT]: jump", turn.call_args.args[1]["content"][-1]["text"])
+            self.assertFalse(c.force_next_thought or c.pending_directive or c.pending_plan)
+
+    def test_concurrent_publications_survive_ack(self):
+        c = self.server._control
+        c.update("one")
+        token = c.stage_turn_directive(self.messages[-1])[2]
+        c.update("two")
+        c.acknowledge_turn(token)
+        self.assertEqual(c.pending_directive, "two")
+        token = c.stage_turn_directive(self.messages[-1])[2]
+        self.client.post(self.path+"resume", json={"force_thinking": True})
+        c.planner["subgoal_version"] += 1
+        c.pending_plan = True
+        c.acknowledge_turn(token)
+        self.assertTrue(c.pending_plan and c.force_next_thought)
+        self.assertIsNone(c.pending_directive)
+
+    def test_reset_before_first_frame_and_observation_failure(self):
+        from unittest.mock import Mock
+        from tests.server_harness import load_server
+
+        s = load_server()
+        state, control = s["_state"], s["_control"]
+        s.update(_executor=Mock(), _emit=Mock())
+        control.update("keep moving", force=False)
+        for cause in ("idle_timeout", "system_prompt_changed"):
+            control.acknowledge_turn(control.stage_turn_directive(self.messages[-1])[2])
+            state.turn_kv_counts = [1]
+            state.last_request_ts = 1 if cause == "idle_timeout" else 0
+            state.system_prompt = "old"
+            s["_prepare_session"](self.messages.copy())
+            self.assertEqual(s["_emit"].call_args.args[0]["source"], cause)
+            self.assertEqual(control.pending_directive, "keep moving")
+            self.assertTrue(control.force_next_thought)
+        for reasoning in (True, False):
+            state.reset()
+            s["_reasoning"] = reasoning
+            def fail(*args):
+                self.assertEqual(state.history[-1]["content"], IDLE)
+                raise RuntimeError("observer")
+            with patch.object(s["_planner"], "observe", side_effect=fail), self.assertLogs(level="ERROR") as logs:
+                s["_record_history"](self.messages[-1], IDLE)
+            self.assertIn("RuntimeError: observer", logs.output[0])
+
+    def test_control_auth_remote_and_redaction(self):
+        from sash import config
+        remote = TestClient(self.server.app, client=("192.0.2.8", 321))
+        path = self.path+"planner"
+        with patch.dict(os.environ, CONTROL_API_KEY=""):
+            for body in (dict(api_key=None), dict(api_url="http://localhost/")):
+                self.assertEqual(remote.post(path, json=body).status_code, 403)
+            self.assertEqual(remote.post(path, json={"interval_steps": 5}).status_code, 200)
+        with patch.dict(os.environ, CONTROL_API_KEY="secret",
+                        NEXTGEN_API_URL="https://alice:password@example.org:8080/v1?token=key#secret"):
+            self.assertEqual(ControlPlane().snapshot()["planner"]["api_url"], "https://example.org:8080/v1")
+            self.assertIsNone(config.snapshot()["CONTROL_API_KEY"])
+            for route in ("instruction", "planner", "pause", "resume"):
+                for header in ("", "Bearer wrong"):
+                    result = self.client.post(self.path+route, json={}, headers={"Authorization": header})
+                    self.assertEqual(result.status_code, 401)
+            result = remote.post(path, json={"api_url": "https://example.org/v1?token=key"},
+                                 headers={"Authorization": "Bearer secret"})
+            self.assertEqual(result.status_code, 200)
+            self.assertNotIn("token=key", remote.get(self.path+"state").text)
+
+    def test_directive_headers_and_tokens(self):
+        from sash import special_tokens
+        markers = [v for k, v in vars(special_tokens).items() if k.isupper() and isinstance(v, str)]
+        for marker in markers + ["[LIVE OBJECTIVE", "[planner subgoal", "[PLANNER UNSTUCK HINT"]:
+            result = self.client.post(self.path+"instruction", json={"instruction": "x\n"+marker})
+            self.assertEqual(result.status_code, 400)
+        result = self.client.post(self.path+"instruction", json={"instruction": "go\r\nleft"})
+        self.assertEqual(result.json()["pending_directive"], "go left")

@@ -514,7 +514,7 @@ def _check_idle_reset():
     has_context = _state.turn_kv_counts or (
         _reasoning and _state.reasoning_context is not None
     )
-    if _idle_secs > 0 and has_context and _state.last_request_ts > 0:
+    if _idle_secs > 0 and has_context and getattr(_state, "last_request_ts", 0) > 0:
         if time.time() - _state.last_request_ts > _idle_secs:
             _do_reset(source="idle_timeout")
             return True
@@ -550,6 +550,22 @@ def _do_reset(source: str = "api"):
         _state.pending_compact_fn = None
     else:
         _state.reset()
+        _planner.reset()
+
+
+def _system_changed(system):
+    has_context = _state.turn_kv_counts or (_reasoning and _state.reasoning_context is not None)
+    return has_context and system != getattr(_state, "system_prompt", None)
+
+
+def _prepare_session(messages):
+    """Resolve session boundaries before staging the current directive."""
+    system = messages[0]["content"] if messages[0]["role"] == "system" else None
+    if _check_idle_reset():
+        messages[:] = _cold_messages(messages)
+    elif _system_changed(system):
+        _do_reset(source="system_prompt_changed")
+        messages[:] = _cold_messages(messages)
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -1383,10 +1399,7 @@ def _prepare_chat(messages: list[dict], streaming: bool = False) -> tuple:
     # which changes that prefix.  Reusing the old KV in that case would make
     # the server silently keep using the stale instruction, so cold-start from
     # the new system prompt and the request's latest image instead.
-    has_context = _state.turn_kv_counts or (
-        _reasoning and _state.reasoning_context is not None
-    )
-    if has_context and system != _state.system_prompt:
+    if _system_changed(system):
         _emit({
             "event":    "fallback_reset",
             "n_history": n_history_turns,
@@ -1696,7 +1709,6 @@ def _record_history(user_message: dict, reply: str) -> None:
     Reasoning mode only records the turn and its boundary here; the cache work happens in
     _advance_context_window, possibly after the response is sent.
     """
-    _planner.observe(user_message, reply, getattr(_state, "system_prompt", ""))
     if _reasoning:
         if _state.reasoning_context is None:
             _state.reasoning_context = ReasoningHistory(_reasoning_history_rounds)
@@ -1714,10 +1726,17 @@ def _record_history(user_message: dict, reply: str) -> None:
         else:
             _state.pending_reasoning_turn = None
         _state.history = context.messages
-        return
-    _state.history.append(copy.deepcopy(user_message))
-    _state.history.append({"role": "assistant",
-                           "content": reply.removesuffix("<|im_end|>")})
+    else:
+        _state.history.append(copy.deepcopy(user_message))
+        _state.history.append({"role": "assistant", "content": reply.removesuffix("<|im_end|>")})
+    _observe(user_message, reply, getattr(_state, "system_prompt", ""))
+
+
+def _observe(user, reply, system):
+    try:
+        _planner.observe(user, reply, system)
+    except Exception:
+        logging.exception("Planner observation failed")
 
 
 def _reasoning_messages(messages: list[dict]) -> list[dict]:
@@ -1818,7 +1837,6 @@ def _snapshot_reasoning_context(allow_images: bool | None = None) -> dict:
 
 def _handle_chat(messages: list[dict], max_tokens: int, parse_ms: float = 0.0, action_only: bool = False) -> tuple[str, dict]:
     """Returns (reply, log_extras) — log_extras is merged into the request event."""
-    _check_idle_reset()
     if _stateless:
         _do_reset(source="stateless")
     if _reasoning:
@@ -1948,15 +1966,19 @@ def _stream_chat_sync(
             _drain_pending_context_compact_locked()
             _predecoded_tls.entry = predecoded
             try:
+                if prepare_user is not None:
+                    _prepare_session(messages)
                 if action_only:
                     try:
                         validate_clean_history(_state.history)
                     except ActionOnlyViolation as exc:
                         raise HTTPException(status_code=409, detail=str(exc)) from exc
+                token = None
                 if prepare_user is not None:
-                    messages[-1] = prepare_user()[0]
+                    messages[-1], _, token = prepare_user()
                 yield from _stream_checked_reasoning(messages, max_tokens, base, parse_ms,
                                                      action_only=action_only)
+                _control.acknowledge_turn(token)
             except HTTPException as exc:
                 yield _sse({"error": {"message": exc.detail, "code": exc.status_code}})
                 yield b"data: [DONE]\n\n"
@@ -1985,8 +2007,9 @@ def _reset_session(source="control_instruction"):
         raise HTTPException(status_code=409, detail="Model inference slot is busy")
     try:
         with _inference_lock:
-            _planner.reset()
             if _direct:
+                _planner.reset()
+                _direct.last_error = None
                 _direct.frames.clear()
                 _direct.last_parse_error = None
             else:
@@ -2091,22 +2114,24 @@ async def chat_completions(request: Request):
     predecoded = None
 
     def prepare_user():
-        user, think = _control.consume_turn_directive(cur_user, directive, force, action_only)
+        user, think, token = _control.stage_turn_directive(cur_user, directive, force, action_only)
         if not _direct:
             _state.live_force = think
             if predecoded is not None and user is not cur_user:
                 # Only text changed, so the already decoded image still matches.
                 predecoded["source_content"] = user["content"]
-        return user, think
+        return user, think, token
 
     if _direct:
         def direct_turn():
             with _inference_lock:
                 with _control.lock:
-                    user, think = prepare_user()
+                    user, think, token = prepare_user()
                     objective = _control.active_instruction
                 reply = _direct.turn(system, user, objective, think, action_only, max_tokens, settings=settings)
-                _planner.observe(user, reply, system)
+                if _direct.last_error is None:
+                    _control.acknowledge_turn(token)
+                    _observe(user, reply, system)
                 return reply
 
         try:
@@ -2160,6 +2185,8 @@ async def chat_completions(request: Request):
             bg_task_local = None
             with _inference_lock:
                 _drain_pending_context_compact_locked()
+                messages = sys_msgs + list(_state.history) + [cur_user]
+                _prepare_session(messages)
                 if action_only:
                     try:
                         validate_clean_history(_state.history)
@@ -2167,7 +2194,7 @@ async def chat_completions(request: Request):
                         raise HTTPException(status_code=409, detail=str(exc)) from exc
                 # Shallow list copy on server-owned history avoids deep-copying prior base64 turns;
                 # _tokenise deep-copies only the active prefill messages before template normalization.
-                messages  = sys_msgs + list(_state.history) + [prepare_user()[0]]
+                messages[-1], _, token = prepare_user()
                 n_history = max(0, sum(1 for m in messages if m["role"] == "user") - 1)
                 try:
                     _predecoded_tls.entry = predecoded
@@ -2309,6 +2336,7 @@ async def chat_completions(request: Request):
                                 _restore_cpu_affinity(prev_affinity)
                         _state.pending_compact_fn = _run_deferred_compact
                         bg_task_local = BackgroundTask(_schedule_context_compact)
+                    _control.acknowledge_turn(token)
                     return reply_local, extras_local, total_ms_local, bg_task_local
                 except HTTPException:
                     raise
@@ -2383,7 +2411,8 @@ async def health():
     fields = dict(control_plane=True, engine_backend=_backend, control=summary, **summary)
     if _direct:
         return dict(status="ok", engine=_backend, **fields, model=settings.model_name,
-                    busy=_request_slot_lock.locked(), kv_seq=0, last_parse_error=_direct.last_parse_error,
+                    busy=_request_slot_lock.locked(), kv_seq=0,
+                    last_error=_direct.last_error, last_parse_error=_direct.last_parse_error,
                     force_thinking_steps=_force_thinking_steps, action_window_frames=_action_window_frames,
                     reasoning_history_rounds=_reasoning_history_rounds,
                     max_len=CONTEXT_LENGTH.get(settings.preset, _kv_window),
@@ -2636,10 +2665,10 @@ def main():
     _force_thinking_steps = args.force_thinking_steps
     _action_window_frames = args.action_window_frames
 
+    _install_log_handlers(args.log_file)
     if config.get_str("ENGINE_BACKEND") == "nextgen_vlm":
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
         return
-    _install_log_handlers(args.log_file)
     init_engine()
 
     _emit({

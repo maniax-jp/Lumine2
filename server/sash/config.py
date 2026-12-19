@@ -63,6 +63,8 @@ SETTINGS: tuple[Setting, ...] = (
     _s("NEXTGEN_API_URL", "str", "http://127.0.0.1:8080/v1/chat/completions", MODEL,
        "OpenAI-compatible chat completions endpoint.", "兼容 OpenAI 的聊天补全接口地址。"),
     _s("NEXTGEN_MODEL", "str", None, MODEL, "Override the preset model ID.", "覆盖预设模型名称。"),
+    _s("CONTROL_API_KEY", "str", None, MODEL, "Optional bearer token required for control API writes.",
+       "设置后，控制 API 写入请求必须携带此 Bearer 令牌。"),
     _s("NEXTGEN_API_KEY", "str", None, MODEL, "Optional bearer token.", "可选的访问令牌。"),
     _s("NEXTGEN_REASONING_STRENGTH", "str", "medium", MODEL, "MuseGlimmer reasoning strength.",
        "MuseGlimmer 推理强度。", choices=("low", "medium", "high", "xhigh")),
@@ -376,7 +378,7 @@ def apply_defaults(environ: MutableMapping[str, str] | None = None) -> None:
 
 def snapshot(environ=None) -> dict[str, str | None]:
     """Effective value of every setting, for the startup log record."""
-    return {setting.name: None if setting.name in {"NEXTGEN_API_KEY", "NEXTGEN_API_URL"}
+    return {setting.name: None if setting.name in {"CONTROL_API_KEY", "NEXTGEN_API_KEY", "NEXTGEN_API_URL"}
             else _raw(setting.name, environ) for setting in SETTINGS}
 
 

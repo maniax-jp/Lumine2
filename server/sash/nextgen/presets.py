@@ -4,7 +4,7 @@ import json
 import re
 from urllib import request
 
-from sash import config
+from sash import config, special_tokens
 
 MODELS = {
     "qwen4": ("Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B", "qwen4-max", "qwen4-35b-a3b"),
@@ -38,6 +38,8 @@ class VLMSettings:
 
 def build_payload(preset, prompt, frames, max_tokens=512, strength=None, model=None):
     options = {}
+    if preset in ("qwen4", "muse_glimmer_1_5"):
+        max_tokens = max(1024, max_tokens)
     if preset == "qwen4":
         prompt += "\nKeep reasoning concise."
         options.update(temperature=1.0, top_p=0.95, top_k=20)
@@ -69,9 +71,44 @@ def user_parts(user):
     return "\n".join(texts), urls
 
 
+_MARKERS = tuple(v for k, v in vars(special_tokens).items() if k.isupper() and isinstance(v, str))
+_HEADER = re.compile(r"\[\s*(?:LIVE\s+OBJECTIVE|PLANNER\s+(?:SUBGOAL|UNSTUCK\s+HINT))", re.I)
+_THINK = re.compile(r"<think>(.*?)</think>", re.I | re.S)
+
+
+def clean_text(value):
+    if not isinstance(value, str):
+        raise ValueError("Expected text")
+    lower = value.lower()
+    if "<|" in value or any(m in lower for m in _MARKERS):
+        raise ValueError("Invalid text")
+    value = " ".join(value.splitlines()).strip()
+    if _HEADER.search(value):
+        raise ValueError("Reserved directive header")
+    return value
+
+
+def split_thinking(value):
+    if not isinstance(value, str):
+        return "", value
+    thoughts = _THINK.findall(value)
+    remaining = _THINK.sub("", value).strip()
+    if "<think>" in remaining.lower():
+        raise ValueError("Incomplete reasoning")
+    return " ".join(thoughts), remaining
+
+
 def json_object(value):
     if isinstance(value, str):
-        value = json.loads(re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", value.strip(), flags=re.I))
+        _, value = split_thinking(value)
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"\{", value):
+            try:
+                obj, _ = decoder.raw_decode(value, match.start())
+                return obj
+            except json.JSONDecodeError:
+                continue
+        raise json.JSONDecodeError("Expected JSON object", value, 0)
     if not isinstance(value, dict):
         raise ValueError("Expected JSON object")
     return value

@@ -21,7 +21,7 @@ class StuckDetector:
                     current = image.resize((16, 16)).convert("L").tobytes()
             except (IndexError, ValueError, OSError, Image.DecompressionBombError):
                 pass
-        unchanged = current is None or (self.previous is not None and
+        unchanged = current is not None and (self.previous is not None and
             sum(abs(a-b) for a, b in zip(current, self.previous)) <= 3 * 256)
         self.stagnant_steps = self.stagnant_steps + 1 if unchanged else 0
         self.previous = current
