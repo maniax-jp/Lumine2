@@ -1,5 +1,6 @@
 """Control-plane client methods, the instruction file watcher and live steering."""
 
+from concurrent.futures import Future
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -19,14 +20,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from control_server_fixture import IDLE_ACTION, ControlServer
 from lumine2_client import cli
-from lumine2_client.model.client import ControlPlaneUnavailable, ModelClient, PLANNER_PRESETS, REASONING_STRENGTHS
-from lumine2_client.run import run_loop
+from lumine2_client.model.client import (ControlPlaneUnavailable, ControlRequestError, ControlState, ModelClient,
+                                         PLANNER_PRESETS, REASONING_STRENGTHS, make_model_client)
+from lumine2_client.run import _execute_batch, run_loop
 from lumine2_client.steering import (MAX_INSTRUCTION_CHARS, InstructionFileWatcher, LiveSteeringCoordinator,
                                      clean_instruction, describe_event, summarize_state,
                                      write_instruction_file)
 
 JAPANESE = "右の建物に入ってアイテムを回収して"
 CHINESE = "进入右边的商店购买弹药"
+FRAME = [{"role": "user", "content": []}]
 
 
 class ServerCase(unittest.TestCase):
@@ -40,6 +43,18 @@ class ServerCase(unittest.TestCase):
         client._session.trust_env = False
         self.addCleanup(client.close)
         return client
+
+    def in_flight(self, gate, call):
+        """Start a request and return its thread once its reply is held at the gate."""
+        worker = threading.Thread(target=call, daemon=True)
+        worker.start()
+        self.assertTrue(gate.arrived.wait(10), "the request never reached the server")
+        return worker
+
+    def deliver(self, gate, worker):
+        gate.release.set()
+        worker.join(10)
+        self.assertFalse(worker.is_alive(), "the held request never finished")
 
 
 class ModelClientControlTests(ServerCase):
@@ -153,6 +168,99 @@ class ModelClientControlTests(ServerCase):
         sent = server.bodies("/v1/chat/completions")[-1]
         self.assertEqual((sent["directive"], sent["force_thinking"]), ("look left", True))
 
+    def test_a_completion_in_flight_across_a_pause_does_not_replace_the_newer_state(self):
+        server = self.serve()
+        client = self.connect(server)
+        client.server_reasoning = False
+        self.assertEqual(client.control_sequence, 0)
+        gate = server.hold("/v1/chat/completions")
+        # Its reply says "not paused" and is already on its way back.
+        worker = self.in_flight(gate, lambda: client.complete(FRAME))
+        paused = client.pause_agent()
+        self.assertEqual((paused.sequence, client.control_sequence), (0, 1))
+        self.deliver(gate, worker)
+        self.assertIs(client.last_control_state, paused)
+        self.assertIs(client.last_control_state["paused"], True)
+        # A request that begins after the write reports the present again.
+        client.complete(FRAME)
+        self.assertIsNot(client.last_control_state, paused)
+        self.assertEqual((client.last_control_state.sequence, client.last_control_state["paused"]), (1, True))
+
+    def test_a_state_poll_in_flight_across_a_resume_does_not_replace_the_newer_state(self):
+        server = self.serve()
+        client = self.connect(server)
+        client.pause_agent()
+        gate = server.hold("/v1/control/state")
+        polled = []
+        worker = self.in_flight(gate, lambda: polled.append(client.get_control_state()))
+        resumed = client.resume_agent()
+        self.deliver(gate, worker)
+        # The caller still gets its reply, marked as begun before the resume.
+        self.assertEqual((polled[0]["paused"], polled[0].sequence, client.control_sequence), (True, 1, 2))
+        self.assertIs(client.last_control_state, resumed)
+        # Even a write whose reply never arrives makes replies in flight out of date.
+        server.fail_with = (503, "busy")
+        with self.assertRaises(ControlRequestError):
+            client.pause_agent()
+        self.assertEqual(client.control_sequence, 3)
+        with self.assertRaises(ControlRequestError):
+            client.get_control_state()  # reading changes nothing
+        self.assertEqual(client.control_sequence, 3)
+
+    def test_control_errors_tell_a_refusal_from_a_passing_failure(self):
+        server = self.serve()
+        client = self.connect(server)
+        for status, transient in ((400, False), (401, False), (403, False), (409, False), (422, False),
+                                  (408, True), (429, True), (500, True), (503, True)):
+            with self.subTest(status=status):
+                server.fail_with = (status, "refused")
+                with self.assertRaises(ControlRequestError) as raised:
+                    client.update_instruction("go")
+                self.assertEqual((raised.exception.status, raised.exception.transient), (status, transient))
+        unreachable = ModelClient("http://127.0.0.1:9", "Lumine2", timeout=2)
+        unreachable._session.trust_env = False
+        self.addCleanup(unreachable.close)
+        with self.assertRaises(ControlRequestError) as raised:
+            unreachable.pause_agent()
+        self.assertEqual((raised.exception.status, raised.exception.transient), (None, True))
+
+    def test_control_routes_send_the_control_key_and_fall_back_to_the_model_key(self):
+        server = self.serve(control_api_key="control-key")
+        client = self.connect(server, api_key="model-key", control_api_key="control-key")
+        client.server_reasoning = False
+        client.pause_agent()
+        client.get_control_state()
+        client.get_health()
+        client.complete(FRAME)
+        self.assertEqual({path: headers.get("Authorization") for _, path, _, headers in server.requests},
+                         {"/v1/control/pause": "Bearer control-key", "/v1/control/state": "Bearer control-key",
+                          "/health": "Bearer model-key", "/v1/chat/completions": "Bearer model-key"})
+        self.assertEqual(client.secrets, ("model-key", "control-key"))
+        # Without a control key of its own, the model key is the control token.
+        self.assertIs(self.connect(server, api_key="control-key").resume_agent()["paused"], False)
+        with self.assertRaises(ControlRequestError) as raised:
+            self.connect(server, api_key="model-key").pause_agent()
+        self.assertEqual((raised.exception.status, raised.exception.transient), (401, False))
+        self.assertNotIn("model-key", str(raised.exception))
+        self.assertIs(server.state["paused"], False)
+
+    def test_the_control_key_is_read_from_the_environment(self):
+        server = self.serve(control_api_key="control-key")
+        with patch("lumine2_client.model.client._load_dotenv"), \
+                patch.dict(os.environ, {"MODEL_API_KEY": "model-key", "LUMINE_CONTROL_API_KEY": "control-key",
+                                        "NO_PROXY": "127.0.0.1"}):
+            with make_model_client(endpoint=server.url) as client:
+                self.assertEqual((client.api_key, client.control_api_key), ("model-key", "control-key"))
+                self.assertIs(client.pause_agent()["paused"], True)
+            del os.environ["LUMINE_CONTROL_API_KEY"]
+            with make_model_client(endpoint=server.url) as client:
+                self.assertIsNone(client.control_api_key)
+                self.assertEqual(client._control_authorization(), {"Authorization": "Bearer model-key"})
+        with self.assertLogs("lumine2_client.model.client", "WARNING") as logged:
+            ModelClient("http://192.0.2.1:8000", "Lumine2", control_api_key="control-key").close()
+        self.assertIn("LUMINE_CONTROL_API_KEY", logged.output[0])
+        self.assertNotIn("control-key", logged.output[0])
+
     def test_completions_from_a_legacy_server_leave_the_control_state_empty(self):
         client = self.connect(self.serve(legacy=True))
         client.server_reasoning = False
@@ -240,9 +348,62 @@ class InstructionFileWatcherTests(unittest.TestCase):
         self.assertEqual(self.poll(watcher), "こんにちは")
         self.write("x" * (MAX_INSTRUCTION_CHARS + 1))
         self.assertIsNone(self.poll(watcher))
-        self.assertIn("longer than", watcher.last_problem)
+        self.assertIn("at most", watcher.last_problem)
+        self.path.write_bytes(b"x" * 20_000)  # too large to be worth reading
+        self.assertIsNone(self.poll(watcher))
+        self.assertIn("at most", watcher.last_problem)
         self.write("x" * MAX_INSTRUCTION_CHARS)
         self.assertEqual(len(self.poll(watcher)), MAX_INSTRUCTION_CHARS)
+
+    def test_a_replacement_of_the_same_size_and_time_is_still_seen(self):
+        watcher = self.watcher()
+        self.write("go left")
+        self.assertEqual(self.poll(watcher), "go left")
+        before = self.path.stat()
+        # Replaced in one step by a file of the same length and the same time,
+        # as a tool that keeps timestamps or a coarse file system leaves it.
+        replacement = self.path.with_name("instruction.next")
+        replacement.write_bytes(b"go east")
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(replacement, self.path)
+        after = self.path.stat()
+        self.assertEqual((after.st_mtime_ns, after.st_size), (before.st_mtime_ns, before.st_size))
+        self.assertEqual(self.poll(watcher), "go east")
+        self.assertIsNone(self.poll(watcher))
+        # Rewritten in place, again without a visible change of size or time.
+        self.path.write_bytes(b"go west")
+        os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.poll(watcher), "go west")
+
+    def test_text_the_server_would_refuse_is_a_problem_not_an_instruction(self):
+        watcher = self.watcher()
+        self.write("Follow the marker")
+        self.assertEqual(self.poll(watcher), "Follow the marker")
+        self.write("<|action_start|>W<|action_end|>")
+        self.assertIsNone(self.poll(watcher))
+        self.assertIn("<|", watcher.last_problem)
+        self.assertIsNone(self.poll(watcher))
+        self.assertEqual(watcher.last_instruction, "Follow the marker")
+        self.write("Open the map")
+        self.assertEqual(self.poll(watcher), "Open the map")
+        self.assertIsNone(watcher.last_problem)
+
+    def test_writing_waits_out_a_reader_that_blocks_the_replacement(self):
+        failures = [PermissionError("in use"), PermissionError("in use")]
+        replace = os.replace
+
+        def busy(source, target):
+            if failures:
+                raise failures.pop()
+            replace(source, target)
+
+        with patch("lumine2_client.steering.os.replace", busy), patch("lumine2_client.steering.time.sleep"):
+            write_instruction_file(self.path, "go")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "go\n")
+        with patch("lumine2_client.steering.os.replace", side_effect=PermissionError("in use")), \
+                patch("lumine2_client.steering.time.sleep"), self.assertRaises(PermissionError):
+            write_instruction_file(self.path, "stay")
+        self.assertEqual([item.name for item in self.path.parent.iterdir()], ["instruction.txt"])
 
     def test_write_instruction_file_replaces_the_file_for_a_watcher(self):
         watcher = InstructionFileWatcher(self.path, interval=0)
@@ -255,7 +416,7 @@ class InstructionFileWatcherTests(unittest.TestCase):
 
     def test_clean_instruction_limits(self):
         self.assertEqual(clean_instruction("  go \n"), "go")
-        for bad in ("", " \n", None, 3, "x" * (MAX_INSTRUCTION_CHARS + 1)):
+        for bad in ("", " \n", None, 3, "x" * (MAX_INSTRUCTION_CHARS + 1), "go <|action_start|>", "<|"):
             with self.subTest(bad=str(bad)[:8]), self.assertRaises(ValueError):
                 clean_instruction(bad)
 
@@ -403,6 +564,87 @@ class LiveSteeringCoordinatorTests(ServerCase):
         self.assertEqual(describe_event(events[0]), "[Steering] Paused by web_hud.")
         self.assertEqual([path for _, path in server.paths() if "control" in path], [])
 
+    def test_a_reply_in_flight_across_a_pause_does_not_resume_the_agent(self):
+        server = self.serve()
+        client = self.ready(server)
+        client.server_reasoning = False
+        steering = self.coordinator(client)
+        gate = server.hold("/v1/chat/completions")
+        worker = self.in_flight(gate, lambda: client.complete(FRAME))  # replies "not paused"
+        self.assertIs(steering.pause(source="web_hud")["paused"], True)
+        self.deliver(gate, worker)
+        steering.observe_completion(client.last_control_state)  # what the loop does on every pass
+        self.assertIs(steering.paused, True)
+        # The loop may have picked the reply up just before the pause was answered.
+        before_pause = ControlState({"instruction_version": 0, "paused": False}, 0)
+        steering.observe_completion(before_pause)
+        steering.observe_control(before_pause)
+        self.assertIs(steering.paused, True)
+        self.assertEqual([event["type"] for event in steering.drain_events()], ["pause"])
+        # A request that began after the pause is believed: another tool resumed the agent.
+        steering.observe_control(ControlState({"instruction_version": 0, "paused": False}, client.control_sequence))
+        self.assertIs(steering.paused, False)
+
+    def test_a_poll_in_flight_across_a_resume_does_not_pause_again(self):
+        server = self.serve()
+        client = self.ready(server)
+        steering = self.coordinator(client)
+        steering.pause()
+        gate = server.hold("/v1/control/state")
+        worker = self.in_flight(gate, steering.process_pending)  # the poll replies "paused"
+        self.assertIs(steering.resume()["paused"], False)
+        self.deliver(gate, worker)
+        self.assertEqual(server.paths().count(("GET", "/v1/control/state")), 1)
+        self.assertIs(steering.paused, False)
+        self.assertEqual([event["type"] for event in steering.drain_events()], ["pause", "resume"])
+
+    def test_a_late_reply_to_an_earlier_write_does_not_undo_a_resume(self):
+        server = self.serve()
+        client = self.ready(server)
+        client.server_reasoning = False
+        steering = self.coordinator(client)
+        server.state["paused"] = True  # paused by another tool; this client has not heard yet
+        gate = server.hold("/v1/control/planner")
+        # A planner change from the HUD, answered "paused" but delivered late.
+        worker = self.in_flight(gate, lambda: client.update_planner_config(enabled=True))
+        steering.apply_instruction("turn left")
+        self.assertIs(steering.paused, True)  # the update's own reply reported the pause
+        steering.resume()
+        self.deliver(gate, worker)
+        self.assertIs(client.last_control_state["paused"], True)
+        steering.observe_completion(client.last_control_state)
+        self.assertIs(steering.paused, False)
+
+    def test_the_steering_generation_advances_with_every_pause_resume_and_instruction(self):
+        server = self.serve()
+        steering = self.coordinator(self.ready(server))
+        seen = [steering.steering_generation]
+
+        def after(change, *args, **kwargs):
+            change(*args, **kwargs)
+            seen.append(steering.steering_generation)
+
+        after(steering.pause)
+        after(steering.pause)  # already paused: nothing new to discard
+        after(steering.resume)
+        after(steering.resume)
+        after(steering.apply_instruction, "turn left")
+        server.fail_with = (500, "busy")
+        after(steering.apply_instruction, "turn right")  # not applied
+        server.fail_with = None
+        after(steering.observe_control, {"instruction_version": 1, "active_instruction": "turn left",
+                                         "paused": False})
+        after(steering.observe_control, {"instruction_version": 9, "active_instruction": "from another tool",
+                                         "paused": False})
+        after(steering.observe_control, {"instruction_version": 9, "paused": True})
+        self.assertEqual(seen, [0, 1, 1, 2, 2, 3, 3, 3, 4, 5])
+        legacy = self.coordinator(self.ready(self.serve(legacy=True)))
+        legacy.pause()
+        legacy.pause()
+        legacy.resume()
+        legacy.apply_instruction("turn left")
+        self.assertEqual(legacy.steering_generation, 3)
+
     def test_a_server_side_pause_is_polled_until_it_ends(self):
         server = self.serve()
         client = self.ready(server)
@@ -449,6 +691,121 @@ class LiveSteeringCoordinatorTests(ServerCase):
         events = steering.drain_events()
         self.assertEqual([(event["applied"], event["source"]) for event in events],
                          [(False, "instruction_file"), (True, "instruction_file")])
+
+    def watched(self, server):
+        """A coordinator watching a file, with a clock the test moves."""
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "instruction.txt"
+        now = [0.0]
+        watcher = InstructionFileWatcher(path, interval=0, clock=lambda: now[0])
+        steering = self.coordinator(self.ready(server), watcher=watcher, clock=lambda: now[0])
+        steering.process_pending()
+
+        def rounds(count=4):
+            for _ in range(count):
+                steering.process_pending()
+                now[0] += 5.0
+
+        return steering, path, rounds
+
+    def sent(self, server):
+        return [body["instruction"] for body in server.bodies("/v1/control/instruction")]
+
+    def test_a_refused_file_instruction_is_reported_once_and_never_sent_again(self):
+        server = self.serve()
+        steering, path, rounds = self.watched(server)
+        for status in (400, 401, 403, 422):
+            with self.subTest(status=status):
+                server.fail_with = (status, "Invalid instruction")
+                text = f"refused with {status}"
+                write_instruction_file(path, text)
+                rounds()
+                self.assertEqual(self.sent(server).count(text), 1)
+                (event,) = steering.drain_events()
+                self.assertEqual((event["applied"], event["retryable"], event["will_retry"], event["instruction"]),
+                                 (False, False, False, text))
+                line = describe_event(event)
+                self.assertIn("will not be tried again", line)
+                self.assertIn(f"HTTP {status}", line)
+        self.assertEqual(steering.current_instruction, "start")
+        # The next instruction saved to the file is taken as usual.
+        server.fail_with = None
+        write_instruction_file(path, "Open the map")
+        rounds()
+        self.assertEqual(steering.current_instruction, "Open the map")
+        self.assertEqual(self.sent(server).count("Open the map"), 1)
+
+    def test_only_failures_that_may_pass_are_sent_again(self):
+        server = self.serve()
+        steering, path, rounds = self.watched(server)
+        for status in (408, 429, 500, 503):
+            with self.subTest(status=status):
+                server.fail_with = (status, "busy")
+                text = f"busy with {status}"
+                write_instruction_file(path, text)
+                rounds(3)
+                self.assertEqual(self.sent(server).count(text), 3)
+                events = steering.drain_events()
+                self.assertEqual([(event["retryable"], event["will_retry"]) for event in events], [(True, True)] * 3)
+                self.assertIn("trying again in 2s", describe_event(events[0]))
+        server.fail_with = None
+        rounds(2)
+        self.assertEqual(steering.current_instruction, "busy with 503")
+        self.assertEqual(self.sent(server).count("busy with 503"), 4)
+        # A failed update from the HUD is the HUD's to send again, not the watcher's.
+        server.fail_with = (503, "busy")
+        event = steering.apply_instruction("from the HUD", source="web_hud")
+        self.assertEqual((event["retryable"], event["will_retry"]), (True, False))
+        rounds()
+        self.assertEqual(self.sent(server).count("from the HUD"), 1)
+
+    def test_special_tokens_in_the_file_never_reach_the_server(self):
+        server = self.serve()
+        steering, path, rounds = self.watched(server)
+        path.write_text("<|action_start|>W<|action_end|>\n", encoding="utf-8")
+        rounds()
+        self.assertEqual(self.sent(server), [])
+        (event,) = steering.drain_events()
+        self.assertEqual((event["applied"], event["retryable"], event["source"], event["instruction"]),
+                         (False, False, "instruction_file", None))
+        self.assertIn("<|", describe_event(event))
+        self.assertIn("will not be tried again", describe_event(event))
+        self.assertEqual(steering.current_instruction, "start")
+        with self.assertRaises(ValueError):
+            steering.apply_instruction("go <|action_start|>")
+        self.assertEqual(self.sent(server), [])
+
+    def test_a_newer_instruction_cancels_the_one_waiting_to_be_sent_again(self):
+        server = self.serve()
+        steering, path, rounds = self.watched(server)
+        server.fail_with = (503, "busy")
+        write_instruction_file(path, "from the file")
+        steering.process_pending()  # failed; due again in two seconds
+        server.fail_with = None
+        steering.apply_instruction("from the HUD", source="web_hud")
+        rounds()
+        self.assertEqual(steering.current_instruction, "from the HUD")
+        self.assertEqual(self.sent(server), ["from the file", "from the HUD"])
+        # An instruction set by another tool supersedes it as well.
+        server.fail_with = (503, "busy")
+        write_instruction_file(path, "from the file again")
+        steering.process_pending()
+        server.fail_with = None
+        steering.observe_control({"instruction_version": 99, "active_instruction": "from another tool",
+                                  "paused": False})
+        rounds()
+        self.assertEqual(steering.current_instruction, "from another tool")
+        self.assertEqual(self.sent(server), ["from the file", "from the HUD", "from the file again"])
+        # So does new file content, even content that cannot be used.
+        server.fail_with = (503, "busy")
+        write_instruction_file(path, "third from the file")
+        steering.process_pending()
+        server.fail_with = None
+        path.write_text("<|nonsense|>", encoding="utf-8")
+        rounds()
+        self.assertEqual(self.sent(server).count("third from the file"), 1)
+        self.assertEqual(steering.current_instruction, "from another tool")
 
     def test_the_background_thread_applies_a_file_change(self):
         server = self.serve()
@@ -663,6 +1020,131 @@ class RunLoopSteeringTests(unittest.TestCase):
         events = [event["type"] for record in records for event in record.get("steering_events", [])]
         self.assertEqual(events, ["pause", "resume"])
 
+    def steered(self, on_complete, game=None):
+        game = game or FakeGame()
+        model = FakeModel(lambda count: on_complete(count, game, steering))
+        steering = LiveSteeringCoordinator(model, "start", system_prompt="PROMPT[start]",
+                                           rebuild_prompt=lambda instruction: f"PROMPT[{instruction}]")
+        records, _ = self.run_loop(game, model, steering)
+        return game, {record["observation_index"]: record for record in records}
+
+    def test_a_reply_inferred_before_a_new_instruction_is_never_executed(self):
+        def on_complete(count, game, steering):
+            if count == 2:
+                # Lands while the second request is in flight: its frame and
+                # its reply belong to the old instruction.
+                steering.apply_instruction(JAPANESE, source="web_hud")
+            if count == 6:
+                game.stop_event.set()
+
+        game, records = self.steered(on_complete)
+        self.assertEqual((records[0]["action_status"], records[0]["instruction"]), ("executed", "start"))
+        self.assertEqual((records[1]["action_status"], records[1]["discard_reason"], records[1]["instruction"]),
+                         ("discarded", "steering_generation", "start"))
+        self.assertNotIn("action_started_at_unix", records[1])
+        # The next action comes from a frame taken after the update.
+        self.assertEqual((records[2]["action_status"], records[2]["instruction"]), ("executed", JAPANESE))
+        self.assertNotIn("discard_reason", records[2])
+
+    def test_a_reply_inferred_before_a_pause_is_not_executed_after_the_resume(self):
+        def on_complete(count, game, steering):
+            if count == 2:
+                # Paused and resumed again before the reply arrives. The loop
+                # is running when it does, and must still not act on it.
+                steering.pause(source="web_hud")
+                steering.resume(source="web_hud")
+            if count == 6:
+                game.stop_event.set()
+
+        game, records = self.steered(on_complete)
+        self.assertEqual(records[0]["action_status"], "executed")
+        self.assertEqual((records[1]["action_status"], records[1]["discard_reason"]),
+                         ("discarded", "steering_generation"))
+        self.assertNotIn("action_started_at_unix", records[1])
+        self.assertEqual(records[2]["action_status"], "executed")
+        self.assertGreater(records[2]["request_queued_at_unix"], records[1]["response_received_at_unix"])
+
+    def test_an_action_waiting_behind_a_running_batch_is_dropped_by_a_new_instruction(self):
+        class SlowFirstBatch(FakeGame):
+            started = threading.Event()
+            finish = threading.Event()
+
+            def step(self, action, **hooks):
+                if self.steps == 0:
+                    self.started.set()
+                    self.finish.wait(10)
+                super().step(action, **hooks)
+
+        second_reply = threading.Event()
+        passes = [0]
+        director = []
+
+        def direct(steering):
+            # The second reply has arrived while the first batch still runs.
+            # Give the loop a few passes to queue it behind that batch.
+            second_reply.wait(10)
+            target = passes[0] + 4
+            deadline = time.monotonic() + 10
+            while passes[0] < target and time.monotonic() < deadline:
+                time.sleep(0.005)
+            steering.apply_instruction(JAPANESE, source="web_hud")
+            SlowFirstBatch.finish.set()
+
+        def on_complete(count, game, steering):
+            if count == 1:
+                drain = steering.drain_events
+
+                def counted():
+                    passes[0] += 1
+                    return drain()
+
+                steering.drain_events = counted
+                director.append(threading.Thread(target=direct, args=(steering,), daemon=True))
+                director[0].start()
+            if count == 2:
+                SlowFirstBatch.started.wait(10)
+                second_reply.set()
+            if count == 6:
+                game.stop_event.set()
+
+        game, records = self.steered(on_complete, SlowFirstBatch())
+        director[0].join(10)
+        self.assertEqual(records[0]["action_status"], "executed")
+        self.assertEqual((records[1]["action_status"], records[1]["discard_reason"]),
+                         ("discarded", "steering_generation"))
+        self.assertNotIn("action_started_at_unix", records[1])
+        self.assertEqual((records[2]["action_status"], records[2]["instruction"]), ("executed", JAPANESE))
+
+    def test_an_obsolete_batch_keeps_no_input_for_its_successor(self):
+        class HandoffGame(FakeGame):
+            def step(self, action, *, keep_inputs=None, on_slice=None, on_batch_complete=None):
+                self.active_keys.add("shift")
+                on_batch_complete()
+                self.kept = keep_inputs()
+                if not self.kept:
+                    self._execute_no_op_action()
+
+        successor = Future()
+        successor.set_result(("", [((0, 0, 0), ["shift"])], {}))
+        batch = [((0, 0, 0), ["shift"])]
+
+        def execute(obsolete):
+            game, timing = HandoffGame(), {}
+            _execute_batch(game, batch, timing, frozenset({"w"}), successor, obsolete=obsolete)
+            return game, timing
+
+        game, timing = execute(lambda: False)
+        self.assertEqual((game.kept, game.active_keys), (True, {"shift"}))
+        self.assertNotIn("action_handoff_invalidated", timing)
+        game, timing = execute(lambda: True)
+        self.assertEqual((game.kept, game.active_keys, game.released), (False, set(), [{"shift"}]))
+        self.assertEqual(timing["action_handoff_invalidated"], "steering_generation")
+        # The change arrives while the handoff waits for the successor.
+        answers = iter([False, True])
+        game, timing = execute(lambda: next(answers))
+        self.assertEqual((game.kept, game.active_keys), (False, set()))
+        self.assertEqual(timing["action_handoff_invalidated"], "steering_generation")
+
     def test_without_steering_options_the_loop_runs_as_before(self):
         game = FakeGame()
         model = FakeModel(lambda count: count == 3 and game.stop_event.set())
@@ -702,6 +1184,7 @@ class CommandLineTests(ServerCase):
     def test_invalid_steering_options_are_refused(self):
         for arguments, message in ((["--hud-port", "0"], "--hud-port"), (["--hud-port", "70000"], "--hud-port"),
                                    (["--hud-host", " "], "--hud-host"),
+                                   (["--hud-host", "http://0.0.0.0/"], "--hud-host"),
                                    (["--planner-preset", "gpt"], "--planner-preset"),
                                    (["--planner-reasoning-strength", "max"], "--planner-reasoning-strength"),
                                    (["--planner-api-url", "localhost:8080"], "--planner-api-url"),

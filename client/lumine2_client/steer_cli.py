@@ -6,8 +6,8 @@
   lumine2-steer planner --enable --preset muse_glimmer_1_5 --reasoning-strength high
   lumine2-steer hud
 
-Talks to the model server's /v1/control/* routes. MODEL_API_KEY is sent as
-the bearer token when it is set.
+Talks to the model server's /v1/control/* routes. The bearer token is
+LUMINE_CONTROL_API_KEY when it is set, otherwise MODEL_API_KEY.
 """
 
 import argparse
@@ -95,6 +95,13 @@ def parse_args(argv=None):
             parser.error(str(exc))
     if args.command == "planner" and args.interval_steps is not None and args.interval_steps < 1:
         parser.error("--interval-steps must be at least 1")
+    if args.command == "hud":
+        from lumine2_client.web_hud import clean_hud_address
+
+        try:
+            args.hud_host = clean_hud_address(args.hud_host, args.hud_port)
+        except ValueError as exc:
+            parser.error(str(exc))
     return args
 
 

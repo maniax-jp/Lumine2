@@ -33,7 +33,13 @@ class RetryBackoff:
 
 
 def _execute_batch(game, action, timing, release_keys, next_response=None, *, continuity=None,
-                   next_requested_at=0.0, predicted_latency=0.0):
+                   next_requested_at=0.0, predicted_latency=0.0, obsolete=None):
+    """Run one batch on the action worker.
+
+    obsolete() turns true once live steering has paused or changed the
+    instruction since this batch was inferred. The batch then keeps no input
+    for a successor: that reply is from before the change as well.
+    """
     def successor_ready():
         game._check_realtime_input()
         # While the next batch is still being inferred, release_keys (movement,
@@ -93,6 +99,19 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
 
         handoff = adaptive_handoff
 
+    if obsolete is not None:
+        current_handoff = handoff
+
+        def handoff():
+            if obsolete():
+                timing["action_handoff_invalidated"] = "steering_generation"
+                return False
+            kept = current_handoff()
+            if kept and obsolete():  # the change arrived during the handoff wait
+                timing["action_handoff_invalidated"] = "steering_generation"
+                return False
+            return kept
+
     timing.update(action_started_at_unix=time.time(), action_started_monotonic=time.perf_counter(),
                   action_target_duration_ms=len(action) * game.action_duration * 1000)
     try:
@@ -124,6 +143,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt, steering=None):
     action_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="general-game-action")
     logger = StepLogger(fout)
     pending = executing = queued = None
+    # steering.steering_generation at the time each was captured. Work from an
+    # earlier generation predates a pause or a new instruction and is dropped.
+    pending_generation = queued_generation = None
     active_record = None
     active_timing = {}
     records = deque()
@@ -147,8 +169,11 @@ def run_loop(game, model_client, args, fout, *, system_prompt, steering=None):
             records.popleft()
 
     def submit_observation():
-        nonlocal requests, requested_at
+        nonlocal requests, requested_at, pending_generation
         game._check_stop()
+        # Read before the frame is taken: a change that lands in between makes
+        # this request obsolete, never the other way round.
+        pending_generation = steering.steering_generation
         obs, metadata = game.observe()
         if continuity is not None:
             requested_at = time.monotonic()
@@ -201,6 +226,9 @@ def run_loop(game, model_client, args, fout, *, system_prompt, steering=None):
         )
         records.append(record)
         return thought, action, record
+
+    def discard_obsolete(record):
+        record.update(action_status="discarded", discard_reason="steering_generation")
 
     try:
         model_client.reset()
@@ -261,6 +289,11 @@ def run_loop(game, model_client, args, fout, *, system_prompt, steering=None):
                     executing = None
                     active_record = None
 
+                if queued is not None and queued_generation != steering.steering_generation:
+                    # Inferred before a pause or a new instruction: never dispatched.
+                    discard_obsolete(queued[1])
+                    queued = None
+
                 if pending is not None and pending.done():
                     _, action, record = collect_response(pending)
                     pending = None
@@ -268,8 +301,13 @@ def run_loop(game, model_client, args, fout, *, system_prompt, steering=None):
                     if "error" not in record and action:
                         invalid_actions = 0
                         retry.reset()
-                        record["action_status"] = "queued"
-                        queued = (action, record)
+                        if pending_generation != steering.steering_generation:
+                            # The frame behind this reply predates a pause or a new
+                            # instruction. The next action needs a fresh frame.
+                            discard_obsolete(record)
+                        else:
+                            record["action_status"] = "queued"
+                            queued, queued_generation = (action, record), pending_generation
                     else:
                         invalid_output = ("error" not in record or
                                           (record.get("error_phase") == "parse"
@@ -335,8 +373,10 @@ def run_loop(game, model_client, args, fout, *, system_prompt, steering=None):
                     active_timing = {}
                     handoff = {} if latency is None else dict(continuity=continuity, next_requested_at=requested_at,
                                                              predicted_latency=latency.seconds)
-                    executing = action_executor.submit(_execute_batch, game, action, active_timing,
-                                                        args.handoff_release_keys, pending, **handoff)
+                    executing = action_executor.submit(
+                        _execute_batch, game, action, active_timing, args.handoff_release_keys, pending,
+                        obsolete=lambda generation=queued_generation: generation != steering.steering_generation,
+                        **handoff)
                     active_record["action_status"] = "executing"
 
                 flush_records()

@@ -75,10 +75,12 @@ def parse_args(argv=None):
     planner.add_argument("--planner-reasoning-strength", choices=REASONING_STRENGTHS,
                          help="Planner reasoning effort")
     args = parser.parse_args(argv)
-    if not 1 <= args.hud_port <= 65535:
-        parser.error("--hud-port must be between 1 and 65535")
-    if not args.hud_host.strip():
-        parser.error("--hud-host must not be empty")
+    from lumine2_client.web_hud import clean_hud_address
+
+    try:
+        args.hud_host = clean_hud_address(args.hud_host, args.hud_port)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.instruction_file is not None and args.instruction_file.is_dir():
         parser.error("--instruction-file must be a file, not a directory")
     if args.planner_api_url is not None:

@@ -2,20 +2,33 @@
 
 ``legacy=True`` gives a server from before /v1/control/*: no control fields in
 /health, no "control" object on completions and HTTP 404 on control routes.
+``control_api_key`` makes control writes need that bearer token, as the
+server's CONTROL_API_KEY does. ``hold(path)`` keeps replies on a path back
+until a test releases them, after the server has already worked them out.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 IDLE_ACTION = ("<|action_start|>0 0 0<|action_sep|><|action_sep|><|action_sep|><|action_sep|>"
                "<|action_sep|><|action_sep|><|action_end|>")
 
 
+class Gate:
+    """Replies on one path wait here: ``arrived`` is set once one is waiting."""
+
+    def __init__(self):
+        self.arrived = Event()
+        self.release = Event()
+
+
 class ControlServer:
-    def __init__(self, *, legacy=False, engine_backend="sash", mount=""):
+    def __init__(self, *, legacy=False, engine_backend="sash", mount="", control_api_key=None):
         self.legacy = legacy
         self.mount = mount
+        self.control_api_key = control_api_key
+        self.gates = {}
         self.lock = Lock()
         self.requests = []          # (method, path, json body or None, headers)
         self.fail_with = None       # (status, text) answered by control routes
@@ -54,6 +67,11 @@ class ControlServer:
         self.httpd.server_close()
         self.thread.join(2)
 
+    def hold(self, path):
+        """Hold back replies on this path; their content is fixed when the request arrives."""
+        gate = self.gates[path] = Gate()
+        return gate
+
     def paths(self):
         return [(method, path) for method, path, _, _ in self.requests]
 
@@ -74,10 +92,15 @@ class ControlServer:
         path = handler.path[len(self.mount):]
         with self.lock:
             self.requests.append((handler.command, path, body, dict(handler.headers)))
-            status, payload = self.route(handler.command, path, body)
+            status, payload = self.route(handler.command, path, body, handler.headers)
+            payload = json.loads(json.dumps(payload))  # as it was now, whatever happens next
+        gate = self.gates.get(path)
+        if gate is not None:
+            gate.arrived.set()
+            gate.release.wait(10)
         self.reply(handler, status, payload)
 
-    def route(self, method, path, body):
+    def route(self, method, path, body, headers):
         state = self.state
         if path == "/health":
             health = {"status": "ok", "engine": "sash", "reasoning": False, "force_thinking_steps": -1,
@@ -109,10 +132,14 @@ class ControlServer:
             return 200, state
         if method != "POST":
             return 405, {"detail": "Method Not Allowed"}
+        if self.control_api_key and headers.get("Authorization") != f"Bearer {self.control_api_key}":
+            return 401, {"detail": "Invalid control token"}
         if action == "instruction":
             instruction = body.get("instruction")
             if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 4096:
                 return 422, {"detail": "instruction must be a non-empty string"}
+            if "<|" in instruction:
+                return 400, {"detail": "Invalid instruction"}
             state["instruction_version"] += 1
             state.update(active_instruction=instruction, instruction_source=body.get("source"),
                          instruction_updated_at=1797660000.123,

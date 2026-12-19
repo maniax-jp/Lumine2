@@ -5,7 +5,9 @@ browser never makes a cross-origin request. Standard library only.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 import json
+import re
 import sys
 import threading
 from urllib.parse import urlsplit
@@ -34,6 +36,72 @@ _PRESET_TO_QUICK = {"qwen4": "hybrid_qwen4", "muse_glimmer_1_5": "hybrid_muse_gl
 # The API key of a planner endpoint is deliberately not settable from a browser.
 _HUD_PLANNER_FIELDS = {"enabled": bool, "preset": str, "model": str, "api_url": str,
                        "interval_steps": int, "reasoning_strength": str, "trigger_now": bool}
+REDACTED = "[redacted]"
+_BEARER = re.compile(r"\b(bearer)\s+[A-Za-z0-9._~+/=-]+", re.I)
+_URL_USERINFO = re.compile(r"\b(https?://)[^\s/@\"'<>]+@", re.I)
+_URL_QUERY = re.compile(r"\b(https?://[^\s?#\"'<>]+)\?[^\s#\"'<>]*", re.I)
+
+
+def redact(text, secrets=()):
+    """Remove credentials from text about a failed request before a browser sees it.
+
+    The model server's error text is forwarded to the page. It may repeat a
+    bearer token, or a URL that carries a key in its query or user part.
+    """
+    text = str(text)
+    for secret in sorted((secret for secret in secrets if secret), key=len, reverse=True):
+        text = text.replace(secret, REDACTED)
+    text = _BEARER.sub(rf"\1 {REDACTED}", text)
+    text = _URL_USERINFO.sub(r"\1", text)
+    return _URL_QUERY.sub(rf"\1?{REDACTED}", text)
+
+
+def clean_hud_address(host, port):
+    """Return the trimmed --hud-host, or raise ValueError naming the option at fault."""
+    if not 1 <= port <= 65535:
+        raise ValueError("--hud-port must be between 1 and 65535")
+    host = host.strip()
+    if len(host) > 2 and host[0] == "[" and host[-1] == "]":
+        host = host[1:-1]  # an IPv6 address written as in a URL
+    if not host:
+        raise ValueError("--hud-host must not be empty")
+    if any(ch.isspace() or ch in "/\\@?#[]" or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        raise ValueError("--hud-host must be a host name or an IP address")
+    return host
+
+
+def _is_address(host):
+    try:
+        ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_any_address(host):
+    """Whether this bind address means every address of the computer (0.0.0.0, ::)."""
+    return _is_address(host) and ip_address(host).is_unspecified
+
+
+def host_allowed(headers, allowed_hosts, any_address):
+    """Whether a request's Host headers name this HUD.
+
+    Another site can point its own domain at this computer (DNS rebinding) so
+    that a browser treats its page and the HUD as one origin. The Host header
+    then still carries that domain. Accepted are loopback names, the names in
+    allowed_hosts and, for a HUD on every address, any IP address: an address,
+    unlike a name, cannot be re-pointed by another site.
+    """
+    if len(headers) != 1:
+        return False
+    try:
+        host = urlsplit("//" + headers[0]).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    host = host.rstrip(".").lower()
+    return _is_loopback(host) or host in allowed_hosts or (any_address and _is_address(host))
 
 
 class HudError(Exception):
@@ -84,6 +152,9 @@ class HudBackend:
         self.client = client
         self.coordinator = coordinator
 
+    def redact(self, text):
+        return redact(text, getattr(self.client, "secrets", ()))
+
     def _legacy(self, action):
         return HudError(501, f"The model server has no live control plane, so {action} is not available.")
 
@@ -124,6 +195,9 @@ class HudBackend:
                     summary["history"].append(text)
         summary["engine_backend"] = summary["engine_backend"] or self.client.engine_backend
         summary["quick_preset"] = quick_preset_of(summary["planner"])
+        if isinstance(summary["planner"]["last_error"], str):
+            # Text of the planner's own failed request, repeated by the server.
+            summary["planner"]["last_error"] = self.redact(summary["planner"]["last_error"])
         result["state"] = summary
         return result
 
@@ -174,7 +248,10 @@ class HudBackend:
             state = self.client.update_planner_config(**fields)
         except ControlPlaneUnavailable as exc:
             raise self._legacy("the Next-Gen Planner") from exc
-        return {"ok": True, "planner": summarize_state(state)["planner"]}
+        planner = summarize_state(state)["planner"]
+        if isinstance(planner["last_error"], str):
+            planner["last_error"] = self.redact(planner["last_error"])
+        return {"ok": True, "planner": planner}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -200,23 +277,36 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, status, payload):
+        if isinstance(payload.get("error"), str):
+            payload = dict(payload, error=self.server.backend.redact(payload["error"]))
         self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                    "application/json; charset=utf-8")
 
     def _host_allowed(self):
-        # A loopback HUD answers only to a loopback name, so a web page cannot
-        # reach it by pointing its own domain at 127.0.0.1 (DNS rebinding).
-        if not self.server.loopback_only:
-            return True
-        host = urlsplit("//" + self.headers.get("Host", "")).hostname
-        return bool(host) and _is_loopback(host)
+        return host_allowed(self.headers.get_all("Host") or [], self.server.allowed_hosts,
+                            self.server.any_address)
+
+    def _discard_body(self):
+        """Take a refused request's body off the socket, then end the connection.
+
+        Closing with the body unread resets the connection on some systems
+        before the refusal can be read.
+        """
+        self.close_connection = True
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if 0 < length <= MAX_BODY_BYTES:
+            self.rfile.read(length)
 
     def _guarded(self, respond):
         try:
             if not self._host_allowed():
-                # The body, if any, is left unread: do not reuse the connection.
-                self.close_connection = True
-                raise HudError(403, "This HUD only answers requests addressed to this computer.")
+                self._discard_body()
+                raise HudError(403, "This HUD only answers requests addressed to this computer or to its "
+                                    "--hud-host. Open it by IP address, or start it with --hud-host set "
+                                    "to the name you use.")
             respond()
         except HudError as exc:
             self._json(exc.status, {"ok": False, "error": str(exc)})
@@ -297,6 +387,11 @@ class SteeringHud:
         server.daemon_threads = True
         server.backend = self.backend
         server.loopback_only = _is_loopback(self.host)
+        server.any_address = _is_any_address(self.host)
+        # Besides loopback names: the configured name and the address it
+        # resolved to. "Every address" names no host; see host_allowed().
+        server.allowed_hosts = frozenset() if server.any_address else frozenset(
+            name.rstrip(".").lower() for name in (self.host, str(server.server_address[0])))
         if not server.loopback_only:
             print(f"Warning: the Web HUD on {self.host} has no login; anyone who can reach this "
                   "address can steer the agent.", flush=True)

@@ -26,6 +26,8 @@ All three settings accept a server root, a `/v1` root, or a complete `/v1/chat/c
 
 When `MODEL_API_KEY` is set, the client sends a bearer credential on health, reset, and completion requests. Use the final URL because redirect responses are treated as errors. The client warns when a key is configured for a non-loopback HTTP endpoint. Use HTTPS to protect the credential in transit.
 
+A server started with `CONTROL_API_KEY` requires that token for control writes (`POST /v1/control/*`). Set `LUMINE_CONTROL_API_KEY` to the same value: the client, `lumine2-steer` and the Web HUD then send it on every `/v1/control/*` request. When `LUMINE_CONTROL_API_KEY` is not set, `MODEL_API_KEY` is sent there instead.
+
 <table width="100%" style="display: table; width: 100%; table-layout: fixed;">
   <thead><tr>
     <th width="26%" align="left">Environment variable</th>
@@ -350,7 +352,9 @@ Pause, resume and the planner settings need the control plane, with one exceptio
 | Live Web Steering HUD | `--web-hud` on the client, or `lumine2-steer hud` | Instruction and pause only, and only with `--web-hud` |
 | `lumine2-steer` | A second terminal, or any orchestrator | Only `status` and `set --write-file` |
 
-**Instruction file.** The client checks the file every 250 ms. When its content changes, the trimmed text becomes the instruction. An empty file and a save that does not change the text are ignored. The file must be UTF-8 and at most 4096 characters.
+**Instruction file.** The client checks the file every 250 ms. When its content changes, the trimmed text becomes the instruction. An empty file and a save that does not change the text are ignored. The file must be UTF-8 and at most 4096 characters, and must not contain `<|`, which marks the model's special tokens. The client compares the content itself, so a file replaced by one of the same size and modification time is still noticed.
+
+If the file cannot be used, or the server refuses its text (an HTTP 4xx reply other than 408 and 429), the client prints one warning and does not send that text again; save a corrected instruction to continue. Only failures that may pass are sent again, every 2 seconds: no reply, HTTP 408, 429 or 5xx. An instruction that arrives in the meantime, from the file, the Web HUD or another tool, cancels the one waiting to be sent again.
 
 ```powershell
 python run.py --game cyberpunk_2077_en --instruction-file .\instruction.txt
@@ -360,7 +364,9 @@ Set-Content -Encoding utf8 .\instruction.txt "Enter the shop on the right and bu
 
 **Live Web Steering HUD.** `--web-hud` serves a control panel at `http://127.0.0.1:8765/` for as long as the client runs. It shows the engine backend, the active objective, the planner's sub-goal and the stuck detector. It has a Pause/Resume button, a planner preset selector, a `reasoning_strength` selector and an instruction box: `Ctrl+Enter` sends the text, and the chips below it send an earlier instruction again. Labels are in Japanese and English. The page uses only the Python standard library and talks only to the client, which forwards to the model server.
 
-The HUD has no login. It listens on `127.0.0.1` by default, and with that address it refuses requests from other web pages and other host names. If you set `--hud-host` to another address, anyone who can reach it can steer the agent.
+The HUD has no login. It listens on `127.0.0.1` by default. If you set `--hud-host` to another address, anyone who can reach it can steer the agent.
+
+On every address, the HUD refuses requests from other web pages and checks the `Host` header of each request, so that another site cannot reach it by pointing its own domain at this computer (DNS rebinding). It answers to `localhost` and loopback addresses, and to the name or address given with `--hud-host`. With `--hud-host 0.0.0.0` (or `::`) it answers to any IP address but to no other name: open it as `http://<IP address>:8765/`, or pass the name you want to use as `--hud-host`. Bearer tokens and URL query strings are removed from server error text before the page shows it.
 
 The planner presets in the HUD send these settings:
 
@@ -373,7 +379,7 @@ The planner presets in the HUD send these settings:
 
 The engine backend itself (`sash`, `hybrid` or `nextgen_vlm`) is chosen when the server starts and cannot be changed from the client.
 
-**`lumine2-steer`.** Installed with the client; `python steer.py` is the same program. It reads the server address from `--server-url`, then `MODEL_API_URL`, then `MODEL_BASE_URL`, then `http://127.0.0.1:8000`, and sends `MODEL_API_KEY` as the bearer token when it is set.
+**`lumine2-steer`.** Installed with the client; `python steer.py` is the same program. It reads the server address from `--server-url`, then `MODEL_API_URL`, then `MODEL_BASE_URL`, then `http://127.0.0.1:8000`. Its bearer token is `LUMINE_CONTROL_API_KEY` when that is set, otherwise `MODEL_API_KEY`.
 
 ```powershell
 lumine2-steer status
@@ -389,13 +395,15 @@ lumine2-steer planner --enable --preset muse_glimmer_1_5 --reasoning-strength hi
 | `set "<instruction>"` | `--no-force-thinking`, `--reset-session`, `--source NAME`, `--write-file PATH` | Set the instruction now, in any language. `--write-file` writes the text to a file watched with `--instruction-file` instead of calling the server |
 | `pause` / `resume` | `resume --force-thinking` | Pause or resume the agent |
 | `planner` | `--enable` / `--disable`, `--preset`, `--model`, `--api-url`, `--interval-steps`, `--reasoning-strength`, `--trigger-now` | Change the planner; with no option, show it |
-| `hud` | `--hud-host`, `--hud-port` | Serve the Web HUD without a game client |
+| `hud` | `--hud-host`, `--hud-port` | Serve the Web HUD without a game client. Both options are checked as on the client |
 
 Every command accepts `--server-url URL` and `--json` (print the server's reply). The exit code is `0` on success, `1` on an error and `3` when the server has no control plane.
 
 ### Pausing
 
 While paused, the client finishes the action batch in progress, releases every key and mouse button the model holds, and sends no further frames. Screen capture stays open, so resuming continues at once with a fresh frame. A pause set by any tool is seen by the client: on the reply to its next frame, or at once when it comes from that client's own Web HUD.
+
+A pause, a resume and every new instruction start a new steering generation. Replies and actions from an earlier generation are discarded (`"action_status": "discarded"` with `"discard_reason": "steering_generation"` in the log), and a batch that was running when the change arrived keeps no key held for its successor. The next action always comes from a frame captured after the change. A reply that was already on its way when the client paused, resumed or changed the instruction cannot undo that change: the client ignores control state from any request that began before its own latest control request was answered.
 
 ### Next-Gen models
 

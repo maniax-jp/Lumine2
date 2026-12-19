@@ -7,6 +7,8 @@
 Configuration:
   MODEL_NAME                  model name in requests (default: Lumine2)
   MODEL_API_KEY               bearer token (optional for local servers)
+  LUMINE_CONTROL_API_KEY      bearer token for /v1/control/* (the server's
+                              CONTROL_API_KEY); MODEL_API_KEY when unset
   MODEL_MAX_TOKENS            default 512
   MODEL_TIMEOUT               request timeout seconds (default 60.0)
 
@@ -56,6 +58,34 @@ class ControlPlaneUnavailable(RuntimeError):
     """The server has no /v1/control/* routes (a legacy server)."""
 
 
+class ControlRequestError(RuntimeError):
+    """A control request failed. ``status`` is the HTTP status, or None without a reply."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def transient(self):
+        """Whether the same request may succeed later: no reply, 408, 429 or 5xx."""
+        return self.status is None or self.status in (408, 429) or self.status >= 500
+
+
+class ControlState(dict):
+    """A control state, with the client's count of control writes when its request began.
+
+    A request that began before a later write (pause, resume, instruction or
+    planner) finished may describe the server as it was before that write, so
+    ``sequence`` lets a reader tell such a state from a current one.
+    """
+
+    __slots__ = ("sequence",)
+
+    def __init__(self, state, sequence):
+        super().__init__(state)
+        self.sequence = sequence
+
+
 def make_model_client(*, endpoint=None):
     """Return a context manager that yields a ready ModelClient."""
     _load_dotenv()
@@ -65,6 +95,7 @@ def make_model_client(*, endpoint=None):
         api_url=endpoint,
         model=_getenv("MODEL_NAME", default=DEFAULT_MODEL),
         api_key=_getenv("MODEL_API_KEY"),
+        control_api_key=_getenv("LUMINE_CONTROL_API_KEY"),
         max_tokens=int(_getenv("MODEL_MAX_TOKENS", default="512")),
         timeout=float(_getenv("MODEL_TIMEOUT", default="60.0")),
     )
@@ -74,15 +105,20 @@ def make_model_client(*, endpoint=None):
 class ModelClient:
     """Thin OpenAI-compatible /v1/chat/completions client."""
 
-    def __init__(self, api_url, model, api_key=None, max_tokens=512, timeout=60.0):
+    def __init__(self, api_url, model, api_key=None, max_tokens=512, timeout=60.0, *, control_api_key=None):
         self.api_url = normalize_endpoint(api_url)
         self.model = model
         self.api_key = api_key
+        # Sent to /v1/control/* instead of api_key when the server's control
+        # writes have their own token (CONTROL_API_KEY on the server).
+        self.control_api_key = control_api_key
         endpoint = urlsplit(self.api_url)
-        if api_key and endpoint.scheme == "http" and not _is_loopback(endpoint.hostname):
-            logging.getLogger(__name__).warning(
-                "MODEL_API_KEY will be sent over unencrypted HTTP to a non-loopback host. Use HTTPS to protect it."
-            )
+        if endpoint.scheme == "http" and not _is_loopback(endpoint.hostname):
+            for name, key in (("MODEL_API_KEY", api_key), ("LUMINE_CONTROL_API_KEY", control_api_key)):
+                if key:
+                    logging.getLogger(__name__).warning(
+                        "%s will be sent over unencrypted HTTP to a non-loopback host. "
+                        "Use HTTPS to protect it.", name)
         self.max_tokens = max_tokens
         self.timeout = timeout
         self._session = requests.Session()
@@ -98,6 +134,10 @@ class ModelClient:
         # Latest control state seen: a full /v1/control/* reply, or the short
         # "control" object attached to a completion. Replaced, never mutated.
         self.last_control_state = None
+        # Control writes finished so far. A reply to a request that began
+        # before the latest write is out of date and is never published.
+        self._control_lock = threading.Lock()
+        self._control_sequence = 0
 
     def __enter__(self):
         return self
@@ -154,9 +194,36 @@ class ModelClient:
     def _authorization(self):
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
+    def _control_authorization(self):
+        key = self.control_api_key or self.api_key
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    @property
+    def secrets(self):
+        """The configured bearer tokens, for removing them from text shown elsewhere."""
+        return tuple(key for key in (self.api_key, self.control_api_key) if key)
+
+    @property
+    def control_sequence(self):
+        """Number of control writes this client has finished, whatever their outcome."""
+        return self._control_sequence
+
+    def _publish_control(self, state, sequence, *, write=False):
+        """Wrap a reported state and make it the latest one, unless it is out of date.
+
+        The reply to a write always counts: it is the server's answer to the
+        latest thing this client asked for.
+        """
+        state = ControlState(state, sequence)
+        with self._control_lock:
+            if write or sequence == self._control_sequence:
+                self.last_control_state = state
+        return state
+
     def check_server_config(self, *, log_path):
         """Validate server-owned context policy, select the mode, and log it."""
         health_url = self._service_route("/health")
+        sequence = self.control_sequence
         try:
             response = self._request("get", health_url, headers=self._authorization(), timeout=self.timeout)
             response.raise_for_status()
@@ -205,20 +272,21 @@ class ModelClient:
         with config_path.open("a", encoding="utf-8") as fout:
             fout.write(json.dumps(record, ensure_ascii=False) + "\n")
         self.server_reasoning = reasoning
-        self._read_health_control(health)
+        self._read_health_control(health, sequence)
         return config
 
-    def _read_health_control(self, health):
+    def _read_health_control(self, health, sequence):
         """Record the optional control-plane fields; legacy servers have none."""
         self.server_control_plane = health.get("control_plane") is True
         backend = health.get("engine_backend")
         self.engine_backend = backend if isinstance(backend, str) else None
         if self.server_control_plane:
-            self.last_control_state = {key: health[key] for key in _HEALTH_CONTROL_FIELDS if key in health}
+            self._publish_control({key: health[key] for key in _HEALTH_CONTROL_FIELDS if key in health}, sequence)
 
     def get_health(self):
         """Return the server's /health object and refresh the control-plane flags."""
         health_url = self._service_route("/health")
+        sequence = self.control_sequence
         try:
             response = self._request("get", health_url, headers=self._authorization(),
                                      timeout=min(self.timeout, CONTROL_TIMEOUT_SECONDS))
@@ -228,39 +296,50 @@ class ModelClient:
             raise RuntimeError(f"Cannot read model server health at {health_url}: {exc}") from exc
         if not isinstance(health, dict):
             raise RuntimeError("Server /health must return a JSON object")
-        self._read_health_control(health)
+        self._read_health_control(health, sequence)
         return health
 
     def _control(self, method, suffix, payload=None):
         """Call a /v1/control/* route and return the control state it replies with."""
         url = self._service_route("/v1/control/" + suffix)
-        kwargs = dict(headers=self._authorization(), timeout=min(self.timeout, CONTROL_TIMEOUT_SECONDS))
-        if method == "post":
+        kwargs = dict(headers=self._control_authorization(), timeout=min(self.timeout, CONTROL_TIMEOUT_SECONDS))
+        write = method == "post"
+        if write:
             kwargs["headers"] = {"Content-Type": "application/json", **kwargs["headers"]}
             kwargs["data"] = orjson.dumps(payload or {})
+        sequence = self.control_sequence
         try:
-            response = self._request(method, url, **kwargs)
-        except requests.RequestException as exc:
-            raise RuntimeError(f"Control request to {url} failed: {exc}") from exc
+            try:
+                response = self._request(method, url, **kwargs)
+            except requests.RequestException as exc:
+                refused = getattr(getattr(exc, "response", None), "status_code", None)
+                raise ControlRequestError(f"Control request to {url} failed: {exc}",
+                                          refused if isinstance(refused, int) else None) from exc
+        finally:
+            if write:
+                # Even a write whose reply was lost may have reached the server:
+                # replies to requests that began before now are out of date.
+                with self._control_lock:
+                    self._control_sequence += 1
         status = response.status_code
         if status in (404, 405):
             self.server_control_plane = False
             raise ControlPlaneUnavailable(
                 f"The server has no live control plane ({url} returned HTTP {status}).")
         if status >= 400:
-            raise RuntimeError(f"Control request to {url} returned HTTP {status}: {response.text[:500]}")
+            raise ControlRequestError(
+                f"Control request to {url} returned HTTP {status}: {response.text[:500]}", status)
         try:
             state = orjson.loads(response.content)
         except ValueError as exc:
-            raise RuntimeError(f"Control request to {url} returned invalid JSON") from exc
+            raise ControlRequestError(f"Control request to {url} returned invalid JSON") from exc
         if not isinstance(state, dict):
-            raise RuntimeError(f"Control request to {url} must return a JSON object")
+            raise ControlRequestError(f"Control request to {url} must return a JSON object")
         self.server_control_plane = True
         backend = state.get("engine_backend")
         if isinstance(backend, str):
             self.engine_backend = backend
-        self.last_control_state = state
-        return state
+        return self._publish_control(state, sequence, write=write)
 
     def get_control_state(self):
         return self._control("get", "state")
@@ -307,6 +386,7 @@ class ModelClient:
 
         self.last_reasoning_context = None
         self.last_request_timing = None
+        control_sequence = self.control_sequence
         payload = {
             "model": model or self.model,
             "messages": messages,
@@ -387,7 +467,9 @@ class ModelClient:
         # Control-plane servers attach their live state to every completion.
         control = body.get("control") if isinstance(body, dict) else None
         if isinstance(control, dict):
-            self.last_control_state = control
+            # Dropped when a pause, resume or instruction update finished while
+            # this request was in flight: its state is from before that write.
+            self._publish_control(control, control_sequence)
         if isinstance(content, list):
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
         if not isinstance(content, str) or not content.strip():

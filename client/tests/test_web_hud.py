@@ -14,7 +14,7 @@ from control_server_fixture import ControlServer
 from lumine2_client.model.client import ModelClient, REASONING_STRENGTHS
 from lumine2_client.steering import LiveSteeringCoordinator
 from lumine2_client.web_hud import (DEFAULT_HOST, DEFAULT_PORT, QUICK_PRESETS, HudError, SteeringHud,
-                                    planner_update, quick_preset_of)
+                                    clean_hud_address, host_allowed, planner_update, quick_preset_of, redact)
 
 JAPANESE = "右の建物に入ってアイテムを回収して"
 JSON = {"Content-Type": "application/json"}
@@ -306,16 +306,129 @@ class RequestCheckTests(HudCase):
         self.assertEqual(response.status, 413)
         self.assertEqual(self.server.bodies("/v1/control/instruction"), [])
 
-    def test_a_hud_on_another_address_warns_that_it_has_no_login(self):
+    def test_a_hud_on_every_address_warns_and_still_refuses_names_it_was_not_given(self):
         self.start()
         with redirect_stdout(io.StringIO()) as printed:
             hud = SteeringHud(self.client, host="0.0.0.0", port=0).start()
         self.addCleanup(hud.close)
         self.assertIn("no login", printed.getvalue())
-        connection = http.client.HTTPConnection("127.0.0.1", hud.port, timeout=10)
-        self.addCleanup(connection.close)
-        connection.request("GET", "/api/state", headers={"Host": "gaming-pc.lan:8765"})
-        self.assertEqual(connection.getresponse().status, 200)
+
+        def status(method, path, host):
+            connection = http.client.HTTPConnection("127.0.0.1", hud.port, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request(method, path, body=b"{}" if method == "POST" else None,
+                               headers={**JSON, "Host": host})
+            response = connection.getresponse()
+            response.read()
+            return response.status
+
+        # A name can be pointed at this computer by anyone (DNS rebinding).
+        for host in (f"gaming-pc.lan:{hud.port}", "evil.example", "0.0.0.0.evil.example", "0.0.0.0.nip.io", ""):
+            with self.subTest(host=host):
+                self.assertEqual(status("GET", "/api/state", host), 403)
+                self.assertEqual(status("POST", "/api/pause", host), 403)
+        self.assertEqual(self.server.bodies("/v1/control/pause"), [])
+        # An address of this computer, or a loopback name, reaches the HUD.
+        for host in (f"192.168.1.20:{hud.port}", f"localhost:{hud.port}", f"127.0.0.1:{hud.port}", "[::1]"):
+            with self.subTest(host=host):
+                self.assertEqual(status("GET", "/api/state", host), 200)
+        self.assertEqual(status("POST", "/api/pause", f"192.168.1.20:{hud.port}"), 200)
+
+    def test_the_host_allowlist_holds_loopback_names_and_the_configured_host(self):
+        named = frozenset({"gaming-pc.lan", "192.168.1.20"})  # --hud-host and the address it resolved to
+        for headers, allowed_hosts, any_address, expected in (
+                (["gaming-pc.lan:8765"], named, False, True),
+                (["GAMING-PC.LAN.:8765"], named, False, True),
+                (["192.168.1.20"], named, False, True),
+                (["localhost:8765"], named, False, True),
+                (["127.0.0.1"], named, False, True),
+                (["[::1]:8765"], named, False, True),
+                (["192.168.1.21:8765"], named, False, False),
+                (["evil.example"], named, False, False),
+                (["gaming-pc.lan.evil.example"], named, False, False),
+                (["gaming-pc.lan", "evil.example"], named, False, False),
+                ([], named, False, False),
+                ([""], named, False, False),
+                (["[::1"], named, False, False),
+                (["192.168.1.21:8765"], frozenset(), True, True),
+                (["[fe80::1]:8765"], frozenset(), True, True),
+                (["evil.example:8765"], frozenset(), True, False)):
+            with self.subTest(headers=headers, any_address=any_address):
+                self.assertIs(host_allowed(headers, allowed_hosts, any_address), expected)
+
+    def test_a_hud_started_with_a_name_answers_to_that_name(self):
+        self.start()
+        hud = SteeringHud(self.client, host="localhost", port=0).start()
+        self.addCleanup(hud.close)
+        self.assertIn("localhost", hud._server.allowed_hosts)
+        self.assertIs(hud._server.any_address, False)
+        self.assertEqual(self.hud._server.allowed_hosts, {"127.0.0.1"})
+
+    def test_hud_addresses_are_checked_the_same_way_for_every_command(self):
+        self.assertEqual(clean_hud_address(" 192.168.1.20 ", 8765), "192.168.1.20")
+        self.assertEqual(clean_hud_address("[::1]", 1), "::1")
+        self.assertEqual(clean_hud_address("gaming-pc.lan", 65535), "gaming-pc.lan")
+        for host, port, option in (("127.0.0.1", 0, "--hud-port"), ("127.0.0.1", 65536, "--hud-port"),
+                                   (" ", 8765, "--hud-host"), ("[]", 8765, "--hud-host"),
+                                   ("two words", 8765, "--hud-host"), ("http://127.0.0.1", 8765, "--hud-host"),
+                                   ("127.0.0.1/hud", 8765, "--hud-host"), ("user@host", 8765, "--hud-host")):
+            with self.subTest(host=host, port=port), self.assertRaisesRegex(ValueError, option):
+                clean_hud_address(host, port)
+
+
+class RedactionTests(HudCase):
+    LEAK = ("upstream sent Authorization: Bearer sk-planner-789 to "
+            "https://user:pw@planner.example/v1/chat/completions?api_key=query-key-000&x=1 "
+            "with control-key-456 and model-key-123")
+    SECRETS = ("sk-planner-789", "query-key-000", "control-key-456", "model-key-123", "user:pw", "api_key")
+
+    def assert_clean(self, text):
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, text)
+        self.assertIn("Bearer [redacted]", text)
+        self.assertIn("https://planner.example/v1/chat/completions?[redacted]", text)
+
+    def test_redact_removes_tokens_url_queries_and_known_keys(self):
+        self.assert_clean(redact(self.LEAK, ("model-key-123", "control-key-456", None, "")))
+        self.assertEqual(redact("bearer abc.DEF-123_~+/=, next"), "bearer [redacted], next")
+        self.assertEqual(redact("GET http://h:8000/v1/control/state?token=abc#top failed"),
+                         "GET http://h:8000/v1/control/state?[redacted]#top failed")
+        for plain in ("The model server has no live control plane.", "HTTP 503: busy",
+                      "Control request to http://127.0.0.1:8000/v1/control/pause failed", "右の建物に入って?"):
+            self.assertEqual(redact(plain, ("model-key-123",)), plain)
+
+    def test_credentials_in_server_errors_never_reach_the_page(self):
+        self.start(control_api_key="control-key-456")
+        self.client.api_key, self.client.control_api_key = "model-key-123", "control-key-456"
+        self.server.fail_with = (500, self.LEAK)
+        response, state = self.get("/api/state")
+        self.assertEqual((response.status, state["ok"]), (200, False))
+        self.assert_clean(state["error"])
+        for path, body in (("/api/instruction", {"instruction": "go"}), ("/api/pause", {}), ("/api/resume", {}),
+                           ("/api/planner", {"trigger_now": True})):
+            with self.subTest(path=path):
+                response, refused = self.post(path, body)
+                self.assertEqual((response.status, refused["ok"]), (502, False))
+                self.assert_clean(refused["error"])
+        # The planner's own failure, as the server reports it in its state.
+        self.server.fail_with = None
+        self.server.state["planner"]["last_error"] = self.LEAK
+        self.assert_clean(self.get("/api/state")[1]["state"]["planner"]["last_error"])
+        self.assert_clean(self.post("/api/planner", {"trigger_now": True})[1]["planner"]["last_error"])
+
+    def test_the_hud_steers_a_server_that_needs_the_control_key(self):
+        self.start(control_api_key="control-key-456")
+        self.client.control_api_key = "control-key-456"
+        self.assertEqual(self.post("/api/pause")[0].status, 200)
+        self.assertEqual(self.post("/api/instruction", {"instruction": JAPANESE})[0].status, 200)
+        self.assertEqual({headers.get("Authorization") for method, _, _, headers in self.server.requests
+                          if method == "POST"}, {"Bearer control-key-456"})
+        self.assertIs(self.server.state["paused"], True)
+        # Without the key the refusal is shown, and the key is not.
+        self.client.control_api_key = None
+        response, refused = self.post("/api/resume")
+        self.assertEqual(response.status, 502)
+        self.assertIn("HTTP 401", refused["error"])
 
 
 if __name__ == "__main__":

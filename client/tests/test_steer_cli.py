@@ -33,7 +33,8 @@ class SteerCliTests(unittest.TestCase):
             item.start()
             self.addCleanup(item.stop)
         for name in list(os.environ):
-            if name.startswith("MODEL_") or name.lower() in ("http_proxy", "https_proxy", "all_proxy"):
+            if (name.startswith("MODEL_") or name == "LUMINE_CONTROL_API_KEY"
+                    or name.lower() in ("http_proxy", "https_proxy", "all_proxy")):
                 del os.environ[name]
 
     def serve(self, **options):
@@ -67,7 +68,8 @@ class SteerCliTests(unittest.TestCase):
         for argv in ([], ["set"], ["set", "  "], ["set", "x" * 4097], ["status", "--server-url", "ftp://host"],
                      ["planner", "--enable", "--disable"], ["planner", "--preset", "gpt"],
                      ["planner", "--reasoning-strength", "max"], ["planner", "--interval-steps", "0"],
-                     ["explode"]):
+                     ["set", "go <|action_start|>"], ["hud", "--hud-port", "0"], ["hud", "--hud-port", "65536"],
+                     ["hud", "--hud-host", " "], ["hud", "--hud-host", "http://0.0.0.0/"], ["explode"]):
             with self.subTest(argv=[item[:12] for item in argv]):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
                     steer_cli.parse_args(argv)
@@ -212,9 +214,38 @@ class SteerCliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("failed", err.getvalue())
 
+    def test_the_control_key_from_the_environment_authorizes_control_writes(self):
+        server = self.serve(control_api_key="control-key")
+        with patch.dict(os.environ, {"MODEL_API_KEY": "model-key", "LUMINE_CONTROL_API_KEY": "control-key"}):
+            code, out, _ = self.steer(server, "pause")
+        self.assertEqual(code, 0)
+        self.assertIn("Paused:          yes", out)
+        self.assertEqual(server.requests[-1][3]["Authorization"], "Bearer control-key")
+        # MODEL_API_KEY alone is used as the control token.
+        with patch.dict(os.environ, {"MODEL_API_KEY": "control-key"}):
+            code, out, _ = self.steer(server, "set", JAPANESE)
+        self.assertEqual((code, server.state["active_instruction"]), (0, JAPANESE))
+        with patch.dict(os.environ, {"MODEL_API_KEY": "model-key"}):
+            code, out, err = self.steer(server, "resume")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("HTTP 401", err)
+        self.assertNotIn("model-key", err)
+        self.assertIs(server.state["paused"], True)
+
+    def test_hud_options_are_checked_and_trimmed(self):
+        args = steer_cli.parse_args(["hud", "--hud-host", " [::1] ", "--hud-port", "9000"])
+        self.assertEqual((args.hud_host, args.hud_port), ("::1", 9000))
+        args = steer_cli.parse_args(["hud"])
+        self.assertEqual((args.hud_host, args.hud_port), ("127.0.0.1", 8765))
+
     def test_hud_command_serves_the_page_until_interrupted(self):
+        import socket
+
         server = self.serve()
         seen = {}
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = str(probe.getsockname()[1])
 
         def interrupt(_):
             import http.client
@@ -231,7 +262,7 @@ class SteerCliTests(unittest.TestCase):
 
         seen["out"] = out = io.StringIO()
         with patch("time.sleep", interrupt), redirect_stdout(out):
-            code = steer_cli.main(["--server-url", server.url, "hud", "--hud-port", "0"])
+            code = steer_cli.main(["--server-url", server.url, "hud", "--hud-port", port])
         self.assertEqual(code, 0)
         self.assertIs(seen["state"]["control_plane"], True)
 

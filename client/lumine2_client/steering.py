@@ -16,9 +16,13 @@ import time
 from lumine2_client.model.client import ControlPlaneUnavailable
 
 MAX_INSTRUCTION_CHARS = 4096       # the server refuses longer instructions
+SPECIAL_TOKEN_MARKER = "<|"        # opens the model's special tokens; the server refuses it
+# UTF-8 needs at most four bytes per character; anything larger is not read at all.
+MAX_INSTRUCTION_FILE_BYTES = 4 * MAX_INSTRUCTION_CHARS + 1024
 DEFAULT_WATCH_INTERVAL = 0.25      # seconds between instruction file checks
 PAUSE_POLL_INTERVAL = 0.5          # a paused agent sends no completions, so it asks
-RETRY_INTERVAL = 2.0               # a file instruction the server could not take
+RETRY_INTERVAL = 2.0               # a file instruction a server failure kept from applying
+REPLACE_ATTEMPTS = 5               # Windows refuses to replace a file while a watcher reads it
 HISTORY_LIMIT = 50
 
 
@@ -31,6 +35,10 @@ def clean_instruction(text):
         raise ValueError("instruction must not be empty")
     if len(text) > MAX_INSTRUCTION_CHARS:
         raise ValueError(f"instruction must be at most {MAX_INSTRUCTION_CHARS} characters")
+    if SPECIAL_TOKEN_MARKER in text:
+        # The server answers this with HTTP 400; sending it could never work.
+        raise ValueError(f"instruction must not contain {SPECIAL_TOKEN_MARKER!r}, "
+                         "which marks the model's special tokens")
     return text
 
 
@@ -43,7 +51,14 @@ def write_instruction_file(path, instruction):
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as fout:
             fout.write(text + "\n")
-        os.replace(temporary, path)
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt == REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.02)
     except BaseException:
         try:
             os.unlink(temporary)
@@ -54,7 +69,12 @@ def write_instruction_file(path, instruction):
 
 
 class InstructionFileWatcher:
-    """Report a new instruction when the file's content changes; never blocks."""
+    """Report a new instruction when the file's content changes; never blocks.
+
+    The content itself is compared on every poll. Size and modification time
+    cannot be trusted for this: a file replaced by one of the same length
+    within the file system's timestamp resolution looks unchanged.
+    """
 
     def __init__(self, path, *, interval=DEFAULT_WATCH_INTERVAL, clock=time.monotonic):
         self.path = Path(path)
@@ -62,15 +82,8 @@ class InstructionFileWatcher:
         self.clock = clock
         self.last_instruction = None
         self.last_problem = None
-        self._seen = None
+        self._seen = None          # the bytes examined last
         self._next_poll = 0.0
-
-    def _signature(self):
-        try:
-            status = self.path.stat()
-        except OSError:
-            return None
-        return status.st_mtime_ns, status.st_size
 
     def prime(self):
         """Take the present content as the starting point and return it, if any."""
@@ -83,21 +96,33 @@ class InstructionFileWatcher:
         if not force and now < self._next_poll:
             return None
         self._next_poll = now + self.interval
-        signature = self._signature()
-        if signature is None or signature == self._seen:
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return None
+        if size > MAX_INSTRUCTION_FILE_BYTES:
+            self.last_problem = f"instruction file must be at most {MAX_INSTRUCTION_CHARS} characters"
             return None
         try:
-            raw = self.path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeDecodeError) as exc:
-            # Mid-write or not UTF-8 yet: leave the signature unseen and try again.
+            data = self.path.read_bytes()
+        except OSError as exc:
+            # Mid-replace: nothing was examined, so the next poll reads it again.
             self.last_problem = f"{type(exc).__name__}: {exc}"
             return None
-        self._seen = signature
-        text = raw.strip()
+        if data == self._seen:
+            return None
+        self._seen = data
+        try:
+            text = data.decode("utf-8-sig").strip()
+        except UnicodeDecodeError as exc:
+            self.last_problem = f"instruction file is not UTF-8 text ({type(exc).__name__}: {exc})"
+            return None
         if not text:
             return None  # an editor truncating the file is not an instruction
-        if len(text) > MAX_INSTRUCTION_CHARS:
-            self.last_problem = f"instruction file is longer than {MAX_INSTRUCTION_CHARS} characters"
+        try:
+            text = clean_instruction(text)
+        except ValueError as exc:
+            self.last_problem = f"instruction file: {exc}"
             return None
         self.last_problem = None
         if text == self.last_instruction:
@@ -113,6 +138,10 @@ class LiveSteeringCoordinator:
     The evaluation loop calls observe_control() with the state piggybacked on
     completions, drain_events() to log what changed, and request_context() for
     the instruction and system prompt of the next request.
+
+    steering_generation counts the changes that make earlier work obsolete: a
+    pause beginning or ending, and every applied instruction. The loop tags
+    each request with it and discards replies and actions from an older one.
     """
 
     def __init__(self, client, instruction, *, system_prompt=None, rebuild_prompt=None,
@@ -135,7 +164,13 @@ class LiveSteeringCoordinator:
         self._seen_completion = None
         self._server_paused = False
         self._local_paused = False
-        self._retry = None
+        self._generation = 0
+        # The client's control_sequence when this coordinator's latest own
+        # write was answered. A state from a request that began earlier may
+        # predate that write and must not undo it.
+        self._control_floor = 0
+        self._retry = None             # (instruction, due) of a file instruction to send again
+        self._reported_problem = None
         self._next_pause_poll = 0.0
         self._thread = None
         self._stopping = threading.Event()
@@ -157,6 +192,10 @@ class LiveSteeringCoordinator:
     @property
     def paused(self):
         return self._local_paused or self._server_paused
+
+    @property
+    def steering_generation(self):
+        return self._generation
 
     def request_context(self):
         """Instruction and system prompt for the next request, read together."""
@@ -200,44 +239,57 @@ class LiveSteeringCoordinator:
         """Make this the live instruction now and return the event that records it."""
         instruction = clean_instruction(text)
         with self._update_lock:
-            fields = dict(source=source, instruction=instruction, previous_instruction=self._instruction,
-                          force_thinking=bool(force_thinking), reset_session=bool(reset_session))
-            state = None
-            if self.control_plane:
-                try:
-                    state = self.client.update_instruction(
-                        instruction, source=source, force_thinking=force_thinking, reset_session=reset_session)
-                except ControlPlaneUnavailable:
-                    state = None  # the flag on the client is now False: fall back below
-                except Exception as exc:
-                    return self._publish("instruction_update", applied=False, mode="control_plane",
-                                         error=str(exc), **fields)
+            return self._apply(instruction, source, force_thinking, reset_session)
+
+    def _apply(self, instruction, source, force_thinking, reset_session, *, retry=False):
+        """Apply a clean instruction; _update_lock is held by the caller."""
+        with self._lock:
+            self._retry = None  # whatever waited to be sent again is superseded by this one
+        fields = dict(source=source, instruction=instruction, previous_instruction=self._instruction,
+                      force_thinking=bool(force_thinking), reset_session=bool(reset_session))
+        state = None
+        if self.control_plane:
             try:
-                if state is None:
-                    if self._rebuild_prompt is None:
-                        raise ValueError("the server has no live control plane and there is no prompt template "
-                                         "to rebuild")
-                    prompt = self._rebuild_prompt(instruction)
-                    mode = "prompt_rebuild"
-                else:
-                    # A zero-reset update leaves the system prompt alone, so the
-                    # server keeps its cache. After a session reset nothing is
-                    # cached, and the prompt should name the new objective.
-                    prompt = (self._rebuild_prompt(instruction)
-                              if reset_session and self._rebuild_prompt is not None else self._system_prompt)
-                    mode = "control_plane"
+                state = self.client.update_instruction(
+                    instruction, source=source, force_thinking=force_thinking, reset_session=reset_session)
+            except ControlPlaneUnavailable:
+                state = None  # the flag on the client is now False: fall back below
             except Exception as exc:
-                return self._publish("instruction_update", applied=False, mode="prompt_rebuild",
-                                     error=str(exc), **fields)
-            with self._lock:
-                self._instruction, self._system_prompt = instruction, prompt
-                self._remember(instruction)
-                if state is not None:
-                    self._seen_control = state
-                    self._absorb(state, announce_instruction=False)
-                    if type(state.get("instruction_version")) is int:
-                        fields["instruction_version"] = state["instruction_version"]
-                return self._publish("instruction_update", applied=True, mode=mode, **fields)
+                # Only a failure that may pass (no reply, 408, 429, 5xx) is worth
+                # sending again; the server refuses the same text the same way.
+                retryable = getattr(exc, "transient", False) is True
+                if retry and retryable:
+                    with self._lock:
+                        self._retry = (instruction, self.clock() + RETRY_INTERVAL)
+                return self._publish("instruction_update", applied=False, mode="control_plane",
+                                     error=str(exc), retryable=retryable, will_retry=retry and retryable,
+                                     **fields)
+        try:
+            if state is None:
+                if self._rebuild_prompt is None:
+                    raise ValueError("the server has no live control plane and there is no prompt template "
+                                     "to rebuild")
+                prompt = self._rebuild_prompt(instruction)
+                mode = "prompt_rebuild"
+            else:
+                # A zero-reset update leaves the system prompt alone, so the
+                # server keeps its cache. After a session reset nothing is
+                # cached, and the prompt should name the new objective.
+                prompt = (self._rebuild_prompt(instruction)
+                          if reset_session and self._rebuild_prompt is not None else self._system_prompt)
+                mode = "control_plane"
+        except Exception as exc:
+            return self._publish("instruction_update", applied=False, mode="prompt_rebuild",
+                                 error=str(exc), retryable=False, will_retry=False, **fields)
+        with self._lock:
+            self._instruction, self._system_prompt = instruction, prompt
+            self._remember(instruction)
+            self._generation += 1
+            if state is not None:
+                self._adopt_reply(state, announce_instruction=False)
+                if type(state.get("instruction_version")) is int:
+                    fields["instruction_version"] = state["instruction_version"]
+            return self._publish("instruction_update", applied=True, mode=mode, **fields)
 
     def on_session_reset(self):
         """The server forgot its history: the next prompt names the live instruction."""
@@ -269,12 +321,37 @@ class LiveSteeringCoordinator:
             return
         with self._lock:
             self._seen_control = control
+            sequence = getattr(control, "sequence", None)
+            if type(sequence) is int and sequence < self._control_floor:
+                # Its request began before this client's latest pause, resume or
+                # instruction update was answered. It may show the server as it
+                # was before, and would undo that write here.
+                return
             self._absorb(control, announce_instruction=True)
+
+    def _adopt_reply(self, state, *, announce_instruction=True):
+        """Take in the reply to this client's own control write; it outranks replies in flight."""
+        with self._lock:
+            sequence = getattr(self.client, "control_sequence", None)
+            if type(sequence) is int:
+                self._control_floor = max(self._control_floor, sequence)
+            self._seen_control = state
+            self._absorb(state, announce_instruction=announce_instruction)
+
+    def _set_paused(self, *, local=None, server=None):
+        """Record a pause flag; a change of the effective state starts a new generation."""
+        before = self.paused
+        if local is not None:
+            self._local_paused = local
+        if server is not None:
+            self._server_paused = server
+        if self.paused != before:
+            self._generation += 1
 
     def _absorb(self, control, *, announce_instruction):
         paused = control.get("paused")
         if isinstance(paused, bool) and paused != self._server_paused:
-            self._server_paused = paused
+            self._set_paused(server=paused)
             self._publish("pause" if paused else "resume", source="server")
         version = control.get("instruction_version")
         if type(version) is not int:
@@ -300,6 +377,8 @@ class LiveSteeringCoordinator:
                       instruction_version=version)
         self._instruction = instruction
         self._remember(instruction)
+        self._generation += 1
+        self._retry = None  # a newer instruction than the one waiting to be sent again
 
     # ---- pause -----------------------------------------------------------
 
@@ -312,11 +391,11 @@ class LiveSteeringCoordinator:
                 except ControlPlaneUnavailable:
                     pass
                 else:
-                    self.observe_control(state)
+                    self._adopt_reply(state)
                     return state
             with self._lock:
                 if not self._local_paused:
-                    self._local_paused = True
+                    self._set_paused(local=True)
                     self._publish("pause", source=source)
             return None
 
@@ -329,24 +408,42 @@ class LiveSteeringCoordinator:
                 except ControlPlaneUnavailable:
                     state = None
                 else:
-                    self.observe_control(state)
+                    self._adopt_reply(state)
             with self._lock:
                 if self._local_paused:
-                    self._local_paused = False
+                    self._set_paused(local=False)
                     self._publish("resume", source=source)
             return state
 
     # ---- background work -------------------------------------------------
 
+    def _report_file_problem(self):
+        """Publish what is wrong with the watched file, once for each problem."""
+        problem = self.watcher.last_problem
+        if problem == self._reported_problem:
+            return
+        self._reported_problem = problem
+        if problem:
+            with self._lock:
+                self._retry = None  # the file no longer holds the instruction that was waiting
+            self._publish("instruction_update", applied=False, mode="instruction_file",
+                          source="instruction_file", instruction=None, error=problem,
+                          retryable=False, will_retry=False)
+
     def process_pending(self):
         """One round of background work: the watched file, retries, pause polling."""
-        text = self.watcher.poll() if self.watcher is not None else None
+        text = None
+        if self.watcher is not None:
+            text = self.watcher.poll()
+            self._report_file_problem()
         now = self.clock()
-        if text is None and self._retry is not None and now >= self._retry[1]:
-            text = self._retry[0]
-        if text is not None:
-            event = self.apply_instruction(text, source="instruction_file")
-            self._retry = None if event["applied"] else (text, now + RETRY_INTERVAL)
+        retry = self._retry
+        if text is not None or (retry is not None and now >= retry[1]):
+            with self._update_lock:
+                if text is None and self._retry is retry:
+                    text = retry[0]  # still the latest instruction: nothing has superseded it
+                if text is not None:
+                    self._apply(text, "instruction_file", True, False, retry=True)
         if self._server_paused and self.control_plane and now >= self._next_pause_poll:
             # Nothing is piggybacked while no completions are sent.
             self._next_pause_poll = now + PAUSE_POLL_INTERVAL
@@ -386,8 +483,13 @@ def describe_event(event):
         version = event.get("instruction_version")
         label = f" v{version}" if version is not None else ""
         if not event.get("applied"):
-            return (f"[Steering] Instruction update from {source} was NOT applied: "
-                    f"{event.get('error', 'unknown error')}")
+            if event.get("will_retry"):
+                outcome = f"was NOT applied (trying again in {RETRY_INTERVAL:g}s)"
+            elif event.get("retryable") is False:
+                outcome = "was NOT applied and will not be tried again"
+            else:
+                outcome = "was NOT applied"
+            return f"[Steering] Instruction update from {source} {outcome}: {event.get('error', 'unknown error')}"
         how = {"control_plane": "live directive, server memory kept",
                "prompt_rebuild": "legacy server, system prompt rebuilt",
                "server_observed": "changed on the server"}.get(event.get("mode"), event.get("mode"))

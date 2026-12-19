@@ -202,9 +202,9 @@ The planning model runs on the server, whose engine backend (`sash`, `hybrid` or
 | `--instruction-file PATH` | Client watches a UTF-8 text file. Save new text into it and that text becomes the instruction |
 | `--web-hud` | Client serves a control panel at `http://127.0.0.1:8765/`: objective, planner sub-goal, stuck detector, Pause/Resume, planner presets and an instruction box (`Ctrl+Enter` sends) |
 
-Instructions can be in any language, including Japanese, English and Chinese. Pausing releases every key and mouse button the model holds and keeps screen capture open, so the agent resumes at once.
+Instructions can be in any language, including Japanese, English and Chinese. Pausing releases every key and mouse button the model holds and keeps screen capture open, so the agent resumes at once. A pause or a new instruction also discards every reply and action the model produced before it: the next action comes from a frame captured afterwards.
 
-These tools use the server's live control plane (`/v1/control/*`). With a server that does not have it, `--instruction-file` and the Web HUD's instruction box still work: Client rebuilds its system prompt with the new instruction, and the server starts a new context for it. See [live steering and Next-Gen models](client/docs/CONFIGURATION.md#steering) for every option.
+These tools use the server's live control plane (`/v1/control/*`). With a server that does not have it, `--instruction-file` and the Web HUD's instruction box still work: Client rebuilds its system prompt with the new instruction, and the server starts a new context for it. If the server sets `CONTROL_API_KEY`, set `LUMINE_CONTROL_API_KEY` to the same token for Client, `lumine2-steer` and the Web HUD; without it they send `MODEL_API_KEY`. The Web HUD answers only to `localhost`, to IP addresses of this computer and to the name given with `--hud-host`. See [live steering and Next-Gen models](client/docs/CONFIGURATION.md#steering) for every option.
 
 <a id="output-format"></a>
 <a id="action-space"></a>

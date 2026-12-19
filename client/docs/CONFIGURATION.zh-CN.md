@@ -26,6 +26,8 @@
 
 设置 `MODEL_API_KEY` 后，客户端为健康检查、重置和推理请求都携带 Bearer 凭据。请填写最终地址，客户端将重定向视为错误。若向非回环 HTTP 地址配置令牌，客户端会发出提示。使用 HTTPS 可以保护传输中的凭据。
 
+服务端设置了 `CONTROL_API_KEY` 时，控制写入（`POST /v1/control/*`）需要该令牌。请把 `LUMINE_CONTROL_API_KEY` 设为相同的值：客户端、`lumine2-steer` 和网页面板会在所有 `/v1/control/*` 请求中发送它。未设置 `LUMINE_CONTROL_API_KEY` 时，这些请求改为发送 `MODEL_API_KEY`。
+
 <table width="100%" style="display: table; width: 100%; table-layout: fixed;">
   <thead><tr>
     <th width="26%" align="left">环境变量</th>
@@ -350,7 +352,9 @@ Adaptive Thinking：需要重新规划时输出思考与动作，其他帧只输
 | 网页面板 | 客户端加 `--web-hud`，或运行 `lumine2-steer hud` | 仅指令和暂停，且仅限 `--web-hud` |
 | `lumine2-steer` | 另开一个终端，或由任意编排程序调用 | 仅 `status` 和 `set --write-file` |
 
-**指令文件。** 客户端每 250 ms 检查一次文件。内容变化时，去掉首尾空白后的文本成为新指令；空文件和内容未变的保存会被忽略。文件必须是 UTF-8，且不超过 4096 个字符。
+**指令文件。** 客户端每 250 ms 检查一次文件。内容变化时，去掉首尾空白后的文本成为新指令；空文件和内容未变的保存会被忽略。文件必须是 UTF-8，不超过 4096 个字符，且不能包含 `<|`（模型特殊标记的起始符）。客户端比较的是文件内容本身，因此即使替换后的文件大小和修改时间都相同，也能发现变化。
+
+如果文件无法使用，或服务端拒绝了其中的文本（除 408 和 429 之外的 HTTP 4xx），客户端只提示一次，不会再次发送该文本；保存修正后的指令即可继续。只有可能恢复的失败才会每 2 秒重发一次：没有收到回复、HTTP 408、429 或 5xx。在此期间到达的新指令（来自文件、网页面板或其他工具）会取消等待重发的那一条。
 
 ```powershell
 python run.py --game cyberpunk_2077_cn --instruction-file .\instruction.txt
@@ -360,7 +364,9 @@ Set-Content -Encoding utf8 .\instruction.txt "进入右边的商店购买弹药"
 
 **网页面板。** `--web-hud` 在客户端运行期间于 `http://127.0.0.1:8765/` 提供控制面板，显示引擎后端、当前目标、规划模型的子目标和卡住检测状态，并提供暂停/恢复按钮、规划模型预设选择、`reasoning_strength` 选择和指令输入框：按 `Ctrl+Enter` 发送，点击下方的历史标签可再次发送之前的指令。界面标签为日文和英文。页面只使用 Python 标准库，并且只与客户端通信，由客户端转发给模型服务端。
 
-面板没有登录验证。默认只监听 `127.0.0.1`，此时会拒绝来自其他网页和其他主机名的请求。如果把 `--hud-host` 设为其他地址，任何能访问该地址的人都可以操控智能体。
+面板没有登录验证。默认只监听 `127.0.0.1`。如果把 `--hud-host` 设为其他地址，任何能访问该地址的人都可以操控智能体。
+
+无论监听哪个地址，面板都会拒绝来自其他网页的请求，并检查每个请求的 `Host` 头，防止其他网站把自己的域名指向本机来访问面板（DNS 重绑定）。面板接受 `localhost` 和回环地址，以及 `--hud-host` 指定的名称或地址。使用 `--hud-host 0.0.0.0`（或 `::`）时，面板接受任意 IP 地址，但不接受其他主机名：请用 `http://<IP 地址>:8765/` 打开，或者把要使用的名称作为 `--hud-host` 传入。服务端错误信息在显示到页面之前，会去掉其中的 Bearer 令牌和 URL 查询字符串。
 
 面板中的预设对应以下规划模型设置：
 
@@ -373,7 +379,7 @@ Set-Content -Encoding utf8 .\instruction.txt "进入右边的商店购买弹药"
 
 引擎后端本身（`sash`、`hybrid` 或 `nextgen_vlm`）在服务端启动时确定，客户端无法更改。
 
-**`lumine2-steer`。** 随客户端一起安装，`python steer.py` 是同一个程序。服务端地址依次取自 `--server-url`、`MODEL_API_URL`、`MODEL_BASE_URL`、`http://127.0.0.1:8000`；设置了 `MODEL_API_KEY` 时会作为 Bearer 令牌发送。
+**`lumine2-steer`。** 随客户端一起安装，`python steer.py` 是同一个程序。服务端地址依次取自 `--server-url`、`MODEL_API_URL`、`MODEL_BASE_URL`、`http://127.0.0.1:8000`。Bearer 令牌优先使用 `LUMINE_CONTROL_API_KEY`，未设置时使用 `MODEL_API_KEY`。
 
 ```powershell
 lumine2-steer status
@@ -389,13 +395,15 @@ lumine2-steer planner --enable --preset muse_glimmer_1_5 --reasoning-strength hi
 | `set "<指令>"` | `--no-force-thinking`、`--reset-session`、`--source NAME`、`--write-file PATH` | 立即设置指令，支持任意语言。`--write-file` 不调用服务端，而是把文本写入由 `--instruction-file` 监视的文件 |
 | `pause` / `resume` | `resume --force-thinking` | 暂停或恢复智能体 |
 | `planner` | `--enable` / `--disable`、`--preset`、`--model`、`--api-url`、`--interval-steps`、`--reasoning-strength`、`--trigger-now` | 修改规划模型；不带选项时只显示 |
-| `hud` | `--hud-host`、`--hud-port` | 不启动游戏客户端，单独提供网页面板 |
+| `hud` | `--hud-host`、`--hud-port` | 不启动游戏客户端，单独提供网页面板。这两个选项的检查方式与客户端相同 |
 
 所有命令都接受 `--server-url URL` 和 `--json`（打印服务端的原始回复）。退出码：成功为 `0`，出错为 `1`，服务端没有控制面为 `3`。
 
 ### 暂停
 
 暂停时，客户端会执行完当前的动作批次，释放模型按住的所有按键和鼠标按钮，并停止发送画面。屏幕捕获保持打开，恢复后立即用新画面继续。任何工具设置的暂停，客户端都会在下一帧的回复中得知；来自该客户端自己的网页面板时立即生效。
+
+暂停、恢复和每一条新指令都会开始新的一代操控（steering generation）。更早一代的回复和动作会被丢弃（日志中为 `"action_status": "discarded"` 和 `"discard_reason": "steering_generation"`），变更到达时正在执行的批次不会为后续批次保留任何按键。下一个动作总是来自变更之后捕获的画面。客户端暂停、恢复或更改指令时已经在途的回复无法撤销这次变更：对于在客户端最近一次控制请求得到应答之前就已发出的请求，客户端会忽略其中携带的控制状态。
 
 ### Next-Gen 模型
 
