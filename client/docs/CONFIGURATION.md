@@ -272,6 +272,21 @@ For comparisons across modes, use `action_slices_finished_monotonic` or `action_
       <td valign="top" style="overflow-wrap: anywhere;">Planner reasoning effort: <code>low</code>, <code>medium</code>, <code>high</code> or <code>xhigh</code></td>
       <td valign="top" style="overflow-wrap: anywhere;">The server's setting</td>
     </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-runtime</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Where the planning model runs: <code>local_<wbr>llamacpp</code> (the server starts it on its own GPU), <code>external</code> (the endpoint in <code>--planner-api-url</code>) or <code>auto</code> (local when the server has the model files). See <a href="#local-runtime">local execution</a></td>
+      <td valign="top" style="overflow-wrap: anywhere;">The server's setting</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--game-vram-reserve-mib MIB</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">VRAM in MiB that the server leaves free for the game when it sizes a local model, <code>0</code> to <code>28672</code>. Does not enable the planner by itself</td>
+      <td valign="top" style="overflow-wrap: anywhere;">The server's setting (<code>10240</code>)</td>
+    </tr>
+    <tr>
+      <td valign="top" style="overflow-wrap: anywhere;"><code>--planner-ctx-len TOKENS</code></td>
+      <td valign="top" style="overflow-wrap: anywhere;">Context length of a local planning model, <code>2048</code> to <code>1048576</code> tokens</td>
+      <td valign="top" style="overflow-wrap: anywhere;">The server's setting</td>
+    </tr>
   </tbody>
 </table>
 
@@ -362,22 +377,22 @@ python run.py --game cyberpunk_2077_en --instruction-file .\instruction.txt
 Set-Content -Encoding utf8 .\instruction.txt "Enter the shop on the right and buy ammo"
 ```
 
-**Live Web Steering HUD.** `--web-hud` serves a control panel at `http://127.0.0.1:8765/` for as long as the client runs. It shows the engine backend, the active objective, the planner's sub-goal and the stuck detector. It has a Pause/Resume button, a planner preset selector, a `reasoning_strength` selector and an instruction box: `Ctrl+Enter` sends the text, and the chips below it send an earlier instruction again. Labels are in Japanese and English. The page uses only the Python standard library and talks only to the client, which forwards to the model server.
+**Live Web Steering HUD.** `--web-hud` serves a control panel at `http://127.0.0.1:8765/` for as long as the client runs. It shows the engine backend, the active objective, the planner's sub-goal and the stuck detector. It also has a **Local Runtime & RTX 5090 Memory Budget** card with the state of the server's local model (a badge: green `ready`, pulsing amber `starting`, neutral `stopped`, red `error`), the loaded GGUF file, the offload strategy, the speculative decoder, the VRAM budget, a `runtime` selector and a Game VRAM Reserve field (MiB, `10240` by default); see [local execution](#local-runtime). It has a Pause/Resume button, a planner preset selector, a `reasoning_strength` selector and an instruction box: `Ctrl+Enter` sends the text, and the chips below it send an earlier instruction again. Labels are in Japanese and English. The page uses only the Python standard library and talks only to the client, which forwards to the model server.
 
 The HUD has no login. It listens on `127.0.0.1` by default. If you set `--hud-host` to another address, anyone who can reach it can steer the agent.
 
-On every address, the HUD refuses requests from other web pages and checks the `Host` header of each request, so that another site cannot reach it by pointing its own domain at this computer (DNS rebinding). It answers to `localhost` and loopback addresses, and to the name or address given with `--hud-host`. With `--hud-host 0.0.0.0` (or `::`) it answers to any IP address but to no other name: open it as `http://<IP address>:8765/`, or pass the name you want to use as `--hud-host`. Bearer tokens and URL query strings are removed from server error text before the page shows it.
+On every address, the HUD refuses requests from other web pages and checks the `Host` header of each request, so that another site cannot reach it by pointing its own domain at this computer (DNS rebinding). It answers to `localhost` and loopback addresses, and to the name or address given with `--hud-host`. With `--hud-host 0.0.0.0` (or `::`) it answers to any IP address but to no other name: open it as `http://<IP address>:8765/`, or pass the name you want to use as `--hud-host`. Bearer tokens and URL query strings are removed from server error text before the page shows it. From a local runtime's error the page also removes the user name in home directory paths, access tokens and keys given as `name=value` or as a command-line option, and it shows model files by name only. A planner endpoint's `api_key` cannot be set from the page.
 
 The planner presets in the HUD send these settings:
 
 | HUD preset | Planner setting |
 |---|---|
-| SASH Only | `enabled: false` |
-| Hybrid: SASH + Qwen4-35B-A3B | `enabled: true`, `preset: qwen4` |
-| Hybrid: SASH + MuseGlimmer 1.5 | `enabled: true`, `preset: muse_glimmer_1_5` |
-| Direct VLM | `enabled: true`, `preset: generic_vlm` |
+| SASH Only (planner off) | `enabled: false` |
+| Hybrid: SASH + local Qwen4-35B-A3B (RTX 5090 + 64GB RAM) | `enabled: true`, `preset: qwen4`, `runtime: auto` |
+| Hybrid: SASH + local MuseGlimmer 1.5 (RTX 5090 + 64GB RAM) | `enabled: true`, `preset: muse_glimmer_1_5`, `runtime: auto` |
+| External VLM endpoint (generic_vlm) | `enabled: true`, `preset: generic_vlm`, `runtime: external` |
 
-The engine backend itself (`sash`, `hybrid` or `nextgen_vlm`) is chosen when the server starts and cannot be changed from the client.
+The engine backend itself (`sash`, `hybrid` or `nextgen_vlm`) is chosen when the server starts and cannot be changed from the client. With the `nextgen_vlm` backend the two local presets are labelled `Direct: local Qwen4-35B-A3B (RTX 5090, draft-mtp)` and `Direct: local MuseGlimmer 1.5 (RTX 5090, draft-dflash)`; they send the same settings. The last preset was named Direct VLM before.
 
 **`lumine2-steer`.** Installed with the client; `python steer.py` is the same program. It reads the server address from `--server-url`, then `MODEL_API_URL`, then `MODEL_BASE_URL`, then `http://127.0.0.1:8000`. Its bearer token is `LUMINE_CONTROL_API_KEY` when that is set, otherwise `MODEL_API_KEY`.
 
@@ -387,14 +402,15 @@ lumine2-steer set "右の建物に入ってアイテムを回収して"
 lumine2-steer pause
 lumine2-steer resume
 lumine2-steer planner --enable --preset muse_glimmer_1_5 --reasoning-strength high
+lumine2-steer planner --runtime local_llamacpp --game-vram-reserve-mib 10240
 ```
 
 | Command | Options | Effect |
 |---|---|---|
-| `status` | | Engine backend, instruction and its version, pause state, planner preset, model and sub-goal, stuck detector |
+| `status` | | Engine backend, instruction and its version, pause state, planner preset, model and sub-goal, the local runtime and its VRAM budget when the server reports them, stuck detector |
 | `set "<instruction>"` | `--no-force-thinking`, `--reset-session`, `--source NAME`, `--write-file PATH` | Set the instruction now, in any language. `--write-file` writes the text to a file watched with `--instruction-file` instead of calling the server |
 | `pause` / `resume` | `resume --force-thinking` | Pause or resume the agent |
-| `planner` | `--enable` / `--disable`, `--preset`, `--model`, `--api-url`, `--interval-steps`, `--reasoning-strength`, `--trigger-now` | Change the planner; with no option, show it |
+| `planner` | `--enable` / `--disable`, `--preset`, `--model`, `--api-url`, `--interval-steps`, `--reasoning-strength`, `--trigger-now`, `--runtime`, `--game-vram-reserve-mib`, `--ctx-len` | Change the planner; with no option, show it |
 | `hud` | `--hud-host`, `--hud-port` | Serve the Web HUD without a game client. Both options are checked as on the client |
 
 Every command accepts `--server-url URL` and `--json` (print the server's reply). The exit code is `0` on success, `1` on an error and `3` when the server has no control plane.
@@ -407,15 +423,65 @@ A pause, a resume and every new instruction start a new steering generation. Rep
 
 ### Next-Gen models
 
-The Next-Gen Planner is a second, larger vision-language model on the server. It breaks a high-level instruction into short sub-goals for the Lumine2 action model. The model runs on the server; the client only selects and configures it.
+The Next-Gen Planner is a second, larger vision-language model on the server. It breaks a high-level instruction into short sub-goals for the Lumine2 action model. The model runs on the server, either started by the server itself on its own GPU or at an external endpoint; the client only selects and configures it.
 
 | Preset | Models | Notes |
 |---|---|---|
-| `qwen4` | `Qwen/Qwen4-35B-A3B-FP8`, `Qwen/Qwen4-35B-A3B`, `qwen4-max` | |
-| `muse_glimmer_1_5` | `meta-models/Muse-Glimmer-1.5-30B`, `meta-models/Muse-Glimmer-30B` | Uses `reasoning_strength`: `low`, `medium`, `high` or `xhigh` |
-| `generic_vlm` | Any OpenAI-compatible vision-language endpoint | Give `--planner-api-url` and `--planner-model` |
+| `qwen4` | `Qwen/Qwen4-35B-A3B-FP8`, `Qwen/Qwen4-35B-A3B`, `qwen4-max`; locally `Qwen4-35B-A3B-UD-IQ4_XS` (GGUF) | Local speculative decoder: `draft-mtp` |
+| `muse_glimmer_1_5` | `meta-models/Muse-Glimmer-1.5-30B`, `meta-models/Muse-Glimmer-30B`; locally `Muse-Glimmer-1.5-30B-INT4-Q4_K` (GGUF) | Uses `reasoning_strength`: `low`, `medium`, `high` or `xhigh`. Local speculative decoder: `draft-dflash` |
+| `generic_vlm` | Any OpenAI-compatible vision-language endpoint | Give `--planner-api-url` and `--planner-model`; always external |
 
-Set the planner at startup with the `--planner-*` arguments, or at any time with `lumine2-steer planner` or the Web HUD. With a legacy server the `--planner-*` arguments are ignored with a warning.
+Set the planner at startup with the `--planner-*` arguments, or at any time with `lumine2-steer planner` or the Web HUD. With a legacy server the `--planner-*` arguments and `--game-vram-reserve-mib` are ignored with a warning.
+
+<a id="local-runtime"></a>
+
+### Local execution on an RTX 5090 (32 GB VRAM) and 64 GB of system RAM
+
+A server with the local runtime starts `Qwen4-35B-A3B` and `MuseGlimmer 1.5` itself, through `llama-server` on its own GPU, from GGUF files in its models directory. No second machine and no cloud endpoint is needed: the game, the Lumine2 server and the model share one RTX 5090 (32 GB VRAM) and 64 GB of system RAM. The server's engine backend decides which of two modes applies:
+
+| Mode | Server backend | What is in VRAM | How the local model is placed |
+|---|---|---|---|
+| **Hybrid** | `hybrid` or `sash`, with the planner enabled | The game (about 10 GiB), the SASH action model (about 14.5 GiB) and the planning model | The model gets the 4.5 to 6 GiB of VRAM that remain and the rest of it goes to system RAM (`fit_strategy: hybrid_vram_sysram_offload`). No speculative decoder is loaded |
+| **Direct** | `nextgen_vlm` | The game (about 10 GiB) and the model, which plays the game itself. SASH is not loaded | The model is fully or almost fully on the GPU with its speculative decoder: `draft-mtp` for Qwen4, `draft-dflash` for MuseGlimmer 1.5 (`fit_strategy: gpu_resident_speculative`, or `gpu_resident` when the budget is too small for the decoder) |
+
+In Hybrid mode the SASH action model keeps the 200 ms action budget and the planning model only sets sub-goals every few steps, so a model that is partly in system RAM is fast enough. In Direct mode every action comes from the model, which is why it is kept on the GPU.
+
+**Game VRAM reserve.** The server measures the free VRAM, sets `game_vram_reserve_mib` aside for the game and gives the rest to the model as its VRAM budget. The default is `10240` MiB (10 GiB). Raise it when the game stutters or runs out of VRAM, and lower it for a light game to put more of the model on the GPU. The range is `0` to `28672` MiB. Changing it may restart the local model, which takes some seconds; the runtime state is `starting` until it is `ready` again.
+
+```powershell
+# at startup
+python run.py --game cyberpunk_2077_en --planner-preset qwen4 --planner-runtime auto --game-vram-reserve-mib 10240
+# at any time
+lumine2-steer planner --game-vram-reserve-mib 12288
+lumine2-steer planner --enable --preset muse_glimmer_1_5 --runtime local_llamacpp --ctx-len 16384
+```
+
+| Setting | Startup argument | `lumine2-steer planner` | Values |
+|---|---|---|---|
+| `runtime` | `--planner-runtime` | `--runtime` | `auto`: local when the server has the model files, otherwise the external endpoint. `local_llamacpp`: always local. `external`: always the endpoint in `api_url` |
+| `game_vram_reserve_mib` | `--game-vram-reserve-mib` | `--game-vram-reserve-mib` | `0` to `28672` MiB; server default `10240` |
+| `ctx_len` | `--planner-ctx-len` | `--ctx-len` | `2048` to `1048576` tokens |
+
+The client checks these values before sending them. `--planner-runtime`, `--game-vram-reserve-mib` and `--planner-ctx-len` alone do not enable the planner: they only say how a local model is run. The Web HUD has the same runtime selector and reserve field in its **Local Runtime & RTX 5090 Memory Budget** card. If the server sets `CONTROL_API_KEY`, or the request does not come from the server's own computer, changing these three settings needs the control token, like `api_url`: set `LUMINE_CONTROL_API_KEY`.
+
+**Runtime status.** `lumine2-steer status`, `lumine2-steer planner` and the Web HUD show what the server reports in `planner.runtime_status`:
+
+```text
+Local runtime:   ready, runtime=auto, active_mode=local_llamacpp, model_file=Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf, fit_strategy=hybrid_vram_sysram_offload, speculative=none
+VRAM budget:     model 4410 MiB, game reserve 10240 MiB, GPU total 32607 MiB, ctx_len=16384
+```
+
+| Field | Meaning |
+|---|---|
+| `state` | `stopped`, `starting`, `ready`, `external` (an external endpoint is in use) or `error` |
+| `active_mode` | What `runtime` resolved to: `local_llamacpp` or `external` |
+| `model_file` | The GGUF file that is loaded |
+| `fit_strategy` | `gpu_resident_speculative`, `gpu_resident`, `hybrid_vram_sysram_offload` or `external` |
+| `speculative` | `draft-mtp`, `draft-dflash` or `none` |
+| `vram_budget_mib` | VRAM the model may use: the free VRAM minus `game_vram_reserve_mib` |
+| `last_error` | Why the runtime failed, when `state` is `error`; printed as a `Runtime error:` line |
+
+A server from before the local runtime reports no `runtime_status`. The two lines are then left out, the HUD card says that the server does not report a local runtime, and such a server ignores the three settings; at startup the client prints a warning when you gave one of them.
 
 ### What is logged
 

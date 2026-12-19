@@ -4,6 +4,7 @@
   lumine2-steer set "右の建物に入ってアイテムを回収して"
   lumine2-steer pause | resume
   lumine2-steer planner --enable --preset muse_glimmer_1_5 --reasoning-strength high
+  lumine2-steer planner --runtime local_llamacpp --game-vram-reserve-mib 10240
   lumine2-steer hud
 
 Talks to the model server's /v1/control/* routes. The bearer token is
@@ -16,8 +17,10 @@ import os
 from pathlib import Path
 import sys
 
-from lumine2_client.model.client import (ControlPlaneUnavailable, PLANNER_PRESETS, REASONING_STRENGTHS,
-                                         _load_dotenv, make_model_client, normalize_endpoint)
+from lumine2_client.model.client import (ControlPlaneUnavailable, DEFAULT_GAME_VRAM_RESERVE_MIB,
+                                         GAME_VRAM_RESERVE_MIB_RANGE, PLANNER_CTX_LEN_RANGE, PLANNER_PRESETS,
+                                         PLANNER_RUNTIMES, REASONING_STRENGTHS, _load_dotenv, make_model_client,
+                                         normalize_endpoint)
 from lumine2_client.steering import clean_instruction, summarize_state, write_instruction_file
 
 DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
@@ -71,6 +74,16 @@ def build_parser():
     planner.add_argument("--interval-steps", type=int, metavar="N")
     planner.add_argument("--reasoning-strength", choices=REASONING_STRENGTHS)
     planner.add_argument("--trigger-now", action="store_true", help="Plan a new sub-goal immediately")
+    planner.add_argument("--runtime", choices=PLANNER_RUNTIMES,
+                         help="Where the planning model runs: on the server's own GPU (local_llamacpp), at "
+                              "--api-url (external), or local when the server has the model files (auto)")
+    planner.add_argument("--game-vram-reserve-mib", type=int, metavar="MIB",
+                         help="VRAM the server leaves free for the game when it sizes a local model, "
+                              f"{GAME_VRAM_RESERVE_MIB_RANGE[0]}..{GAME_VRAM_RESERVE_MIB_RANGE[1]} MiB "
+                              f"(server default: {DEFAULT_GAME_VRAM_RESERVE_MIB})")
+    planner.add_argument("--ctx-len", type=int, metavar="TOKENS",
+                         help="Context length of a local model, "
+                              f"{PLANNER_CTX_LEN_RANGE[0]}..{PLANNER_CTX_LEN_RANGE[1]} tokens")
 
     hud = commands.add_parser("hud", parents=[common],
                               help="Serve the Live Web Steering HUD without a game client")
@@ -95,6 +108,12 @@ def parse_args(argv=None):
             parser.error(str(exc))
     if args.command == "planner" and args.interval_steps is not None and args.interval_steps < 1:
         parser.error("--interval-steps must be at least 1")
+    if args.command == "planner":
+        for option, value, (low, high) in (
+                ("--game-vram-reserve-mib", args.game_vram_reserve_mib, GAME_VRAM_RESERVE_MIB_RANGE),
+                ("--ctx-len", args.ctx_len, PLANNER_CTX_LEN_RANGE)):
+            if value is not None and not low <= value <= high:
+                parser.error(f"{option} must be between {low} and {high}")
     if args.command == "hud":
         from lumine2_client.web_hud import clean_hud_address
 
@@ -107,7 +126,9 @@ def parse_args(argv=None):
 
 def planner_fields(args):
     fields = {"preset": args.preset, "model": args.model, "api_url": args.api_url,
-              "interval_steps": args.interval_steps, "reasoning_strength": args.reasoning_strength}
+              "interval_steps": args.interval_steps, "reasoning_strength": args.reasoning_strength,
+              "runtime": args.runtime, "game_vram_reserve_mib": args.game_vram_reserve_mib,
+              "ctx_len": args.ctx_len}
     fields = {key: value for key, value in fields.items() if value is not None}
     if args.enable:
         fields["enabled"] = True
@@ -120,6 +141,34 @@ def planner_fields(args):
 
 def _text(value, missing="-"):
     return missing if value is None or value == "" else str(value)
+
+
+def _mib(value):
+    return f"{value} MiB" if type(value) in (int, float) else "-"
+
+
+def format_runtime(planner):
+    """Lines about the server's local planning model; none for a server that reports nothing."""
+    status = planner.get("runtime_status")
+    configured = (planner.get("runtime"), planner.get("game_vram_reserve_mib"), planner.get("ctx_len"))
+    if status is None and all(value is None for value in configured):
+        return []
+    status = status or {}
+    runtime = planner.get("runtime") if planner.get("runtime") is not None else status.get("mode")
+    reserve = status.get("game_vram_reserve_mib")
+    if reserve is None:
+        reserve = planner.get("game_vram_reserve_mib")
+    ctx_len = status.get("ctx_len") if status.get("ctx_len") is not None else planner.get("ctx_len")
+    lines = [
+        f"Local runtime:   {_text(status.get('state'))}, runtime={_text(runtime)}, "
+        f"active_mode={_text(status.get('active_mode'))}, model_file={_text(status.get('model_file'))}, "
+        f"fit_strategy={_text(status.get('fit_strategy'))}, speculative={_text(status.get('speculative'))}",
+        f"VRAM budget:     model {_mib(status.get('vram_budget_mib'))}, game reserve {_mib(reserve)}, "
+        f"GPU total {_mib(status.get('vram_total_mib'))}, ctx_len={_text(ctx_len)}",
+    ]
+    if status.get("last_error"):
+        lines.append(f"Runtime error:   {status['last_error']}")
+    return lines
 
 
 def format_status(summary, *, server_url, control_plane=True):
@@ -143,6 +192,7 @@ def format_status(summary, *, server_url, control_plane=True):
     lines.append(f"Sub-goal:        {subgoal_version if planner['subgoal'] else ''}{_text(planner['subgoal'])}")
     if planner["last_error"]:
         lines.append(f"Planner error:   {planner['last_error']}")
+    lines.extend(format_runtime(planner))
     stuck = summary["stuck_detector"]
     if stuck is None:
         lines.append("Stuck detector:  -")

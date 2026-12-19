@@ -15,7 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from control_server_fixture import ControlServer
+from control_server_fixture import RUNTIME_STATUS, ControlServer
 from lumine2_client import steer_cli
 from lumine2_client.steering import InstructionFileWatcher
 
@@ -68,6 +68,11 @@ class SteerCliTests(unittest.TestCase):
         for argv in ([], ["set"], ["set", "  "], ["set", "x" * 4097], ["status", "--server-url", "ftp://host"],
                      ["planner", "--enable", "--disable"], ["planner", "--preset", "gpt"],
                      ["planner", "--reasoning-strength", "max"], ["planner", "--interval-steps", "0"],
+                     ["planner", "--runtime", "cloud"], ["planner", "--runtime"],
+                     ["planner", "--game-vram-reserve-mib", "-1"], ["planner", "--game-vram-reserve-mib", "28673"],
+                     ["planner", "--game-vram-reserve-mib", "10GiB"], ["planner", "--game-vram-reserve-mib", "1.5"],
+                     ["planner", "--ctx-len", "2047"], ["planner", "--ctx-len", "1048577"],
+                     ["planner", "--ctx-len", "16k"], ["status", "--runtime", "auto"],
                      ["set", "go <|action_start|>"], ["hud", "--hud-port", "0"], ["hud", "--hud-port", "65536"],
                      ["hud", "--hud-host", " "], ["hud", "--hud-host", "http://0.0.0.0/"], ["explode"]):
             with self.subTest(argv=[item[:12] for item in argv]):
@@ -96,6 +101,75 @@ class SteerCliTests(unittest.TestCase):
             "Stuck detector:  STUCK (stagnant_steps=9, repeat_ratio=0.8)",
         ])
         self.assertEqual(server.paths(), [("GET", "/v1/control/state")])
+
+    def test_status_shows_the_local_runtime_and_its_memory_budget(self):
+        server = self.serve(engine_backend="hybrid", local_runtime=True)
+        server.state["planner"].update(enabled=True, preset="muse_glimmer_1_5",
+                                       model="meta-models/Muse-Glimmer-1.5-30B")
+        code, out, err = self.steer(server, "status")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines(), [
+            f"Server:          {server.url}/v1/chat/completions",
+            "Engine backend:  hybrid",
+            "Instruction:     v0 -",
+            "Paused:          no",
+            "Planner:         enabled, preset=muse_glimmer_1_5, model=meta-models/Muse-Glimmer-1.5-30B, "
+            "reasoning_strength=medium, interval_steps=15",
+            "Sub-goal:        -",
+            "Local runtime:   ready, runtime=auto, active_mode=local_llamacpp, "
+            "model_file=Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf, fit_strategy=hybrid_vram_sysram_offload, "
+            "speculative=none",
+            "VRAM budget:     model 4410 MiB, game reserve 10240 MiB, GPU total 32607 MiB, ctx_len=16384",
+            "Stuck detector:  ok (stagnant_steps=0, repeat_ratio=0.12)",
+        ])
+        # Direct mode: the model is resident on the GPU with its speculative decoder.
+        server.state["planner"]["runtime_status"].update(
+            preset="qwen4", model_file="Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", speculative="draft-mtp",
+            fit_strategy="gpu_resident_speculative", vram_budget_mib=21560)
+        _, out, _ = self.steer(server, "status")
+        self.assertIn("model_file=Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf, "
+                      "fit_strategy=gpu_resident_speculative, speculative=draft-mtp\n", out)
+        self.assertIn("VRAM budget:     model 21560 MiB, game reserve 10240 MiB", out)
+        self.assertNotIn("Runtime error:", out)
+        code, out, _ = self.steer(server, "status", "--json")
+        self.assertEqual(json.loads(out)["planner"]["runtime_status"], server.state["planner"]["runtime_status"])
+
+    def test_status_shows_a_runtime_that_is_starting_stopped_or_failed(self):
+        server = self.serve(local_runtime=True)
+        status = server.state["planner"]["runtime_status"]
+        status.update(state="starting", model_file=None, fit_strategy=None, speculative=None, vram_budget_mib=None)
+        _, out, _ = self.steer(server, "status")
+        self.assertIn("Local runtime:   starting, runtime=auto, active_mode=local_llamacpp, model_file=-, "
+                      "fit_strategy=-, speculative=-\n", out)
+        self.assertIn("VRAM budget:     model -, game reserve 10240 MiB, GPU total 32607 MiB, ctx_len=16384\n", out)
+        status.update(state="error", last_error="llama-server exited with code 1: CUDA out of memory")
+        _, out, _ = self.steer(server, "status")
+        self.assertIn("Local runtime:   error, ", out)
+        self.assertIn("Runtime error:   llama-server exited with code 1: CUDA out of memory\n", out)
+        status.update(state="stopped", last_error=None)
+        _, out, _ = self.steer(server, "status")
+        self.assertIn("Local runtime:   stopped, ", out)
+        self.assertNotIn("Runtime error:", out)
+
+    def test_a_server_without_a_local_runtime_shows_no_runtime_lines(self):
+        for options in ({}, {"legacy": True}):
+            with self.subTest(options=options):
+                code, out, err = self.steer(self.serve(**options), "status")
+                self.assertEqual((code, err), (0, ""))
+                for line in ("Local runtime:", "VRAM budget:", "Runtime error:"):
+                    self.assertNotIn(line, out)
+        # /health of a server that has one carries it, for the case that only /health can be read.
+        server = self.serve(local_runtime=True)
+        summary = steer_cli.summarize_state({"engine_backend": "hybrid", "nextgen_runtime": RUNTIME_STATUS})
+        out = steer_cli.format_status(summary, server_url=server.url, control_plane=False)
+        self.assertIn("Local runtime:   ready, runtime=auto, active_mode=local_llamacpp", out)
+        self.assertIn("game reserve 10240 MiB", out)
+        # The settings without a status: what is known is shown.
+        self.assertEqual(steer_cli.format_runtime({"runtime": "external", "game_vram_reserve_mib": 8192,
+                                                   "ctx_len": None, "runtime_status": None}), [
+            "Local runtime:   -, runtime=external, active_mode=-, model_file=-, fit_strategy=-, speculative=-",
+            "VRAM budget:     model -, game reserve 8192 MiB, GPU total -, ctx_len=-"])
+        self.assertEqual(steer_cli.format_runtime({"runtime_status": None}), [])
 
     def test_status_of_a_fresh_server_and_as_json(self):
         server = self.serve()
@@ -174,6 +248,49 @@ class SteerCliTests(unittest.TestCase):
         code, out, _ = self.steer(server, "planner")
         self.assertEqual((code, server.paths()[-1]), (0, ("GET", "/v1/control/planner")))
         self.assertIn("Planner:         disabled, preset=qwen4", out)
+
+    def test_planner_runtime_options_map_onto_the_contract_fields(self):
+        server = self.serve(engine_backend="hybrid", local_runtime=True)
+        code, out, err = self.steer(server, "planner", "--enable", "--preset", "qwen4", "--runtime",
+                                    "local_llamacpp", "--game-vram-reserve-mib", "12288", "--ctx-len", "32768")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(server.bodies("/v1/control/planner")[-1], {
+            "enabled": True, "preset": "qwen4", "runtime": "local_llamacpp", "game_vram_reserve_mib": 12288,
+            "ctx_len": 32768})
+        self.assertIn("Local runtime:   ready, runtime=local_llamacpp, active_mode=local_llamacpp", out)
+        self.assertIn("VRAM budget:     model 2362 MiB, game reserve 12288 MiB, GPU total 32607 MiB, "
+                      "ctx_len=32768\n", out)
+        # Each option alone is a partial update; the ends of both ranges are accepted.
+        for arguments, body in ((("--runtime", "auto"), {"runtime": "auto"}),
+                                (("--game-vram-reserve-mib", "0"), {"game_vram_reserve_mib": 0}),
+                                (("--game-vram-reserve-mib", "28672"), {"game_vram_reserve_mib": 28672}),
+                                (("--ctx-len", "2048"), {"ctx_len": 2048}),
+                                (("--ctx-len", "1048576"), {"ctx_len": 1048576}),
+                                (("--runtime", "external"), {"runtime": "external"})):
+            with self.subTest(arguments=arguments):
+                code, out, _ = self.steer(server, "planner", *arguments)
+                self.assertEqual((code, server.bodies("/v1/control/planner")[-1]), (0, body))
+        self.assertIn("Local runtime:   external, runtime=external, active_mode=external, model_file=-, "
+                      "fit_strategy=external, speculative=none", out)
+        # Reading the planner shows the runtime as well, and --json the status as the server sent it.
+        code, out, _ = self.steer(server, "planner")
+        self.assertEqual((code, server.paths()[-1]), (0, ("GET", "/v1/control/planner")))
+        self.assertIn("Local runtime:   external", out)
+        code, out, _ = self.steer(server, "planner", "--json")
+        self.assertEqual(json.loads(out)["planner"]["runtime_status"]["pid"], 134500)
+        # A refusal by the server is an error, and names what it refused.
+        server.fail_with = (400, "Invalid game_vram_reserve_mib")
+        code, out, err = self.steer(server, "planner", "--game-vram-reserve-mib", "4096")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("Invalid game_vram_reserve_mib", err)
+
+    def test_planner_runtime_options_on_a_server_from_before_them(self):
+        server = self.serve()
+        code, out, err = self.steer(server, "planner", "--enable", "--runtime", "auto",
+                                    "--game-vram-reserve-mib", "10240")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Planner:         enabled, preset=qwen4", out)
+        self.assertNotIn("Local runtime:", out)
 
     def test_a_planner_reply_without_the_full_state_is_still_shown(self):
         args = steer_cli.parse_args(["planner"])

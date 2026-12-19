@@ -10,11 +10,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from control_server_fixture import ControlServer
-from lumine2_client.model.client import ModelClient, REASONING_STRENGTHS
-from lumine2_client.steering import LiveSteeringCoordinator
+from control_server_fixture import RUNTIME_STATUS, ControlServer
+from lumine2_client.model.client import ModelClient, PLANNER_RUNTIMES, REASONING_STRENGTHS
+from lumine2_client.steering import RUNTIME_STATUS_FIELDS, LiveSteeringCoordinator
 from lumine2_client.web_hud import (DEFAULT_HOST, DEFAULT_PORT, QUICK_PRESETS, HudError, SteeringHud,
-                                    clean_hud_address, host_allowed, planner_update, quick_preset_of, redact)
+                                    clean_hud_address, host_allowed, planner_update, quick_preset_labels,
+                                    quick_preset_of, redact, redact_runtime_error)
 
 JAPANESE = "右の建物に入ってアイテムを回収して"
 JSON = {"Content-Type": "application/json"}
@@ -66,13 +67,23 @@ class PageTests(HudCase):
                      "ACTIVE PLANNER SUB-GOAL", "サブゴール", "Stuck detector", "スタック検出",
                      "一時停止 / Pause", "再開 / Resume", "reasoning_strength", "Ctrl+Enter",
                      "color-scheme: dark", 'name="viewport"', "/api/state", "/api/instruction", "/api/pause",
-                     "/api/resume", "/api/planner", "e.ctrlKey", "localStorage", 'class="chips"'):
+                     "/api/resume", "/api/planner", "e.ctrlKey", "localStorage", 'class="chips"',
+                     "LOCAL RUNTIME &amp; RTX 5090 MEMORY BUDGET", "ローカル実行とメモリ予算",
+                     "Game VRAM Reserve (MiB)", 'id="runtime"', 'id="applyRuntime"', "VRAM budget: ",
+                     "speculative: ", "offload: ", "r.model_file", "r.last_error", "game_vram_reserve_mib",
+                     '<input type="number" id="reserve" min="0" max="28672" step="256" value="10240"'):
             with self.subTest(text=text):
                 self.assertIn(text, page)
         # Nothing is loaded from another origin, and instructions are never parsed as HTML.
         for forbidden in ("http://", "https://", "innerHTML", "<link", "src="):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, page)
+        # Each runtime state has its own badge: green, pulsing amber, neutral and red.
+        for badge in ('ready: ["準備完了 / Ready", "ok"]', 'starting: ["起動中… / Starting…", "warn pulse"]',
+                      'stopped: ["停止 / Stopped", ""]', 'error: ["エラー / Error", "bad"]',
+                      "@keyframes pulse", "--ok:#3fb97f", "--warn:#e0a53a", "--bad:#ef6464"):
+            with self.subTest(badge=badge):
+                self.assertIn(badge, page)
         policy = response.getheader("Content-Security-Policy")
         self.assertIn("default-src 'none'", policy)
         self.assertIn("connect-src 'self'", policy)
@@ -81,17 +92,35 @@ class PageTests(HudCase):
 
     def test_defaults_and_quick_presets(self):
         self.assertEqual((DEFAULT_HOST, DEFAULT_PORT), ("127.0.0.1", 8765))
-        self.assertEqual([preset["label"] for preset in QUICK_PRESETS.values()],
-                         ["SASH Only", "Hybrid: SASH + Qwen4-35B-A3B", "Hybrid: SASH + MuseGlimmer 1.5",
-                          "Direct VLM"])
+        self.assertEqual(quick_preset_labels(), {
+            "sash_only": "SASH Only (planner off)",
+            "hybrid_qwen4": "Hybrid: SASH + local Qwen4-35B-A3B (RTX 5090 + 64GB RAM)",
+            "hybrid_muse_glimmer": "Hybrid: SASH + local MuseGlimmer 1.5 (RTX 5090 + 64GB RAM)",
+            "external_vlm": "External VLM endpoint (generic_vlm)"})
+        self.assertEqual(quick_preset_labels("hybrid"), quick_preset_labels("sash"))
+        # Without SASH the same two presets run the model as the engine itself.
+        self.assertEqual(quick_preset_labels("nextgen_vlm"), {
+            "sash_only": "SASH Only (planner off)",
+            "hybrid_qwen4": "Direct: local Qwen4-35B-A3B (RTX 5090, draft-mtp)",
+            "hybrid_muse_glimmer": "Direct: local MuseGlimmer 1.5 (RTX 5090, draft-dflash)",
+            "external_vlm": "External VLM endpoint (generic_vlm)"})
         self.assertEqual(QUICK_PRESETS["sash_only"]["planner"], {"enabled": False})
-        self.assertEqual(QUICK_PRESETS["hybrid_qwen4"]["planner"], {"enabled": True, "preset": "qwen4"})
+        self.assertEqual(QUICK_PRESETS["hybrid_qwen4"]["planner"],
+                         {"enabled": True, "preset": "qwen4", "runtime": "auto"})
         self.assertEqual(QUICK_PRESETS["hybrid_muse_glimmer"]["planner"],
-                         {"enabled": True, "preset": "muse_glimmer_1_5"})
-        self.assertEqual(QUICK_PRESETS["direct_vlm"]["planner"], {"enabled": True, "preset": "generic_vlm"})
+                         {"enabled": True, "preset": "muse_glimmer_1_5", "runtime": "auto"})
+        self.assertEqual(QUICK_PRESETS["external_vlm"]["planner"],
+                         {"enabled": True, "preset": "generic_vlm", "runtime": "external"})
         for name, preset in QUICK_PRESETS.items():
             self.assertEqual(quick_preset_of(preset["planner"]), name)
+            self.assertIn(preset["planner"].get("runtime"), (None, *PLANNER_RUNTIMES))
         self.assertIsNone(quick_preset_of({"enabled": None, "preset": "qwen4"}))
+        # A server from before the runtime field reports none: the preset is still recognized.
+        self.assertEqual(quick_preset_of({"enabled": True, "preset": "qwen4"}), "hybrid_qwen4")
+        self.assertEqual(quick_preset_of({"enabled": True, "preset": "qwen4", "runtime": "local_llamacpp"}),
+                         "hybrid_qwen4")
+        # The same model at an external endpoint is none of the local presets.
+        self.assertIsNone(quick_preset_of({"enabled": True, "preset": "muse_glimmer_1_5", "runtime": "external"}))
 
     def test_unknown_paths_are_not_found(self):
         self.start()
@@ -125,10 +154,77 @@ class StateTests(HudCase):
         self.assertEqual((state["planner"]["subgoal"], state["planner"]["reasoning_strength"],
                           state["quick_preset"]), ("Turn right toward the shop", "high", "hybrid_muse_glimmer"))
         self.assertEqual(state["stuck_detector"], {"is_stuck": True, "stagnant_steps": 9, "repeat_ratio": 0.12})
-        self.assertEqual(data["quick_presets"], {name: preset["label"] for name, preset in QUICK_PRESETS.items()})
+        self.assertEqual(data["quick_presets"], quick_preset_labels("hybrid"))
+        self.assertEqual(data["planner_runtimes"], ["auto", "local_llamacpp", "external"])
+        self.assertEqual(data["game_vram_reserve_mib"], {"default": 10240, "min": 0, "max": 28672})
         self.assertEqual(data["reasoning_strengths"], list(REASONING_STRENGTHS))
         self.assertEqual(state["history"], ["start"])
         self.assertEqual(data["local"]["instruction"], "start")
+
+    def test_state_shows_the_local_runtime_and_its_memory_budget(self):
+        self.start(engine_backend="hybrid", local_runtime=True)
+        self.server.state["planner"].update(enabled=True, preset="muse_glimmer_1_5")
+        _, data = self.get("/api/state")
+        planner = data["state"]["planner"]
+        self.assertIs(data["local_runtime"], True)
+        self.assertEqual((planner["runtime"], planner["game_vram_reserve_mib"], planner["ctx_len"]),
+                         ("auto", 10240, 16384))
+        status = planner["runtime_status"]
+        self.assertEqual(set(status), set(RUNTIME_STATUS_FIELDS))
+        self.assertEqual(status, {key: RUNTIME_STATUS[key] for key in RUNTIME_STATUS_FIELDS})
+        self.assertEqual((status["state"], status["active_mode"], status["model_file"], status["fit_strategy"],
+                          status["speculative"], status["vram_budget_mib"], status["game_vram_reserve_mib"]),
+                         ("ready", "local_llamacpp", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                          "hybrid_vram_sysram_offload", "none", 4410, 10240))
+        # The process id and the model's own listen address stay out of the browser.
+        self.assertNotIn("134500", json.dumps(data))
+        self.assertNotIn("8081", json.dumps(data))
+        self.assertEqual(data["state"]["quick_preset"], "hybrid_muse_glimmer")
+
+    def test_direct_mode_shows_the_speculative_decoder_and_direct_labels(self):
+        self.start(engine_backend="nextgen_vlm", local_runtime=True, with_client_loop=False)
+        self.server.state["planner"].update(enabled=True, preset="qwen4")
+        self.server.state["planner"]["runtime_status"].update(
+            preset="qwen4", model_file="/home/maniax/.local/share/lumine2/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/"
+                                       "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            mmproj_file="C:\\models\\Qwen4-35B-A3B-GGUF\\mmproj-F16.gguf", speculative="draft-mtp",
+            fit_strategy="gpu_resident_speculative", vram_free_before_mib=31800, vram_budget_mib=21560)
+        _, data = self.get("/api/state")
+        status = data["state"]["planner"]["runtime_status"]
+        # Only file names are shown, whatever the server sent.
+        self.assertEqual((status["model_file"], status["mmproj_file"], status["speculative"],
+                          status["fit_strategy"], status["vram_budget_mib"]),
+                         ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "mmproj-F16.gguf", "draft-mtp",
+                          "gpu_resident_speculative", 21560))
+        self.assertEqual(data["quick_presets"]["hybrid_qwen4"], "Direct: local Qwen4-35B-A3B (RTX 5090, draft-mtp)")
+        self.assertNotIn("maniax", json.dumps(data))
+
+    def test_every_runtime_state_reaches_the_page(self):
+        self.start(local_runtime=True)
+        for state in ("stopped", "starting", "ready", "external", "error"):
+            with self.subTest(state=state):
+                self.server.state["planner"]["runtime_status"]["state"] = state
+                self.assertEqual(self.get("/api/state")[1]["state"]["planner"]["runtime_status"]["state"], state)
+
+    def test_a_server_without_a_local_runtime_reports_none(self):
+        self.start(engine_backend="hybrid")
+        _, data = self.get("/api/state")
+        planner = data["state"]["planner"]
+        self.assertEqual((data["ok"], data["local_runtime"], planner["runtime_status"], planner["runtime"],
+                          planner["game_vram_reserve_mib"], planner["ctx_len"]),
+                         (True, False, None, None, None, None))
+        # A legacy server, and one that only says it is /health, are no different.
+        self.start(legacy=True)
+        self.assertIs(self.get("/api/state")[1]["local_runtime"], False)
+        self.start(legacy=True, with_client_loop=False)
+        _, data = self.get("/api/state")
+        self.assertEqual((data["ok"], data["local_runtime"], data["state"]["planner"]["runtime_status"]),
+                         (True, False, None))
+        # Something that is not an object where the status belongs is ignored.
+        self.start()
+        self.server.state["planner"]["runtime_status"] = "ready"
+        _, data = self.get("/api/state")
+        self.assertEqual((data["ok"], data["state"]["planner"]["runtime_status"]), (True, None))
 
     def test_state_of_a_legacy_server_comes_from_the_running_client(self):
         self.start(legacy=True)
@@ -237,10 +333,10 @@ class ActionTests(HudCase):
     def test_quick_presets_and_reasoning_strength_configure_the_planner(self):
         self.start()
         expected = {"sash_only": {"enabled": False},
-                    "hybrid_qwen4": {"enabled": True, "preset": "qwen4"},
-                    "hybrid_muse_glimmer": {"enabled": True, "preset": "muse_glimmer_1_5",
+                    "hybrid_qwen4": {"enabled": True, "preset": "qwen4", "runtime": "auto"},
+                    "hybrid_muse_glimmer": {"enabled": True, "preset": "muse_glimmer_1_5", "runtime": "auto",
                                             "reasoning_strength": "xhigh"},
-                    "direct_vlm": {"enabled": True, "preset": "generic_vlm"}}
+                    "external_vlm": {"enabled": True, "preset": "generic_vlm", "runtime": "external"}}
         for name, fields in expected.items():
             with self.subTest(preset=name):
                 body = {"quick_preset": name}
@@ -257,6 +353,68 @@ class ActionTests(HudCase):
         _, data = self.post("/api/planner", {"trigger_now": True})
         self.assertEqual(self.server.bodies("/v1/control/planner")[-1], {"trigger_now": True})
         self.assertEqual(data["planner"]["subgoal"], "sub-goal 1")
+        # The name this preset had before, from a page that was left open.
+        self.post("/api/planner", {"quick_preset": "direct_vlm"})
+        self.assertEqual(self.server.bodies("/v1/control/planner")[-1], expected["external_vlm"])
+        # This server predates the runtime field and ignored it; the preset is still shown as chosen.
+        self.assertNotIn("runtime", self.server.state["planner"])
+        self.assertEqual(self.get("/api/state")[1]["state"]["quick_preset"], "external_vlm")
+
+    def test_runtime_and_memory_budget_are_changed_from_the_page(self):
+        self.start(engine_backend="hybrid", local_runtime=True)
+        response, data = self.post("/api/planner", {"runtime": "local_llamacpp", "game_vram_reserve_mib": 12288})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.server.bodies("/v1/control/planner")[-1],
+                         {"runtime": "local_llamacpp", "game_vram_reserve_mib": 12288})
+        status = data["planner"]["runtime_status"]
+        self.assertEqual((data["planner"]["runtime"], data["planner"]["game_vram_reserve_mib"], status["mode"],
+                          status["game_vram_reserve_mib"], status["vram_budget_mib"]),
+                         ("local_llamacpp", 12288, "local_llamacpp", 12288, 2362))
+        self.assertNotIn("pid", status)
+        for body in ({"ctx_len": 32768}, {"game_vram_reserve_mib": 0}, {"game_vram_reserve_mib": 28672},
+                     {"ctx_len": 2048}, {"ctx_len": 1048576}, {"runtime": "auto"}):
+            with self.subTest(body=body):
+                self.assertEqual(self.post("/api/planner", body)[0].status, 200)
+                self.assertEqual(self.server.bodies("/v1/control/planner")[-1], body)
+        self.assertEqual(self.server.state["planner"]["ctx_len"], 1048576)
+        # A quick preset and the budget in one request: the explicit runtime wins over the preset's.
+        self.post("/api/planner", {"quick_preset": "hybrid_qwen4", "runtime": "local_llamacpp",
+                                   "game_vram_reserve_mib": 10240})
+        self.assertEqual(self.server.bodies("/v1/control/planner")[-1],
+                         {"enabled": True, "preset": "qwen4", "runtime": "local_llamacpp",
+                          "game_vram_reserve_mib": 10240})
+        _, data = self.post("/api/planner", {"quick_preset": "external_vlm"})
+        self.assertEqual((data["planner"]["runtime_status"]["state"], data["planner"]["runtime_status"]["model_file"]),
+                         ("external", None))
+        self.assertEqual(self.get("/api/state")[1]["state"]["quick_preset"], "external_vlm")
+
+    def test_runtime_settings_are_validated_before_they_reach_the_server(self):
+        for body in ({"runtime": "cloud"}, {"runtime": ""}, {"runtime": 1}, {"runtime": True},
+                     {"runtime": ["auto"]}, {"game_vram_reserve_mib": -1}, {"game_vram_reserve_mib": 28673},
+                     {"game_vram_reserve_mib": "10240"}, {"game_vram_reserve_mib": 10240.0},
+                     {"game_vram_reserve_mib": True}, {"ctx_len": 2047}, {"ctx_len": 1048577},
+                     {"ctx_len": "16384"}, {"ctx_len": 16384.5}, {"ctx_len": False},
+                     {"runtime": "auto", "api_key": "secret"}, {"quick_preset": "hybrid_qwen4", "api_key": "k"},
+                     {"runtime": "auto", "llama_args": "--api-key x"}, {"quick_preset": ["hybrid_qwen4"]},
+                     {"runtime": "auto", "game_vram_reserve_mib": 99999}):
+            with self.subTest(body=body), self.assertRaises(HudError) as raised:
+                planner_update(body)
+            self.assertEqual(raised.exception.status, 400)
+        self.assertEqual(planner_update({"runtime": "external", "game_vram_reserve_mib": 0, "ctx_len": 2048}),
+                         {"runtime": "external", "game_vram_reserve_mib": 0, "ctx_len": 2048})
+        with self.assertRaisesRegex(HudError, "api_key cannot be set from the Web HUD"):
+            planner_update({"runtime": "auto", "api_key": "secret"})
+        with self.assertRaisesRegex(HudError, "game_vram_reserve_mib must be an integer from 0 to 28672"):
+            planner_update({"game_vram_reserve_mib": 28673})
+        self.start(local_runtime=True)
+        for body in ({"runtime": "cloud"}, {"game_vram_reserve_mib": 40000}, {"ctx_len": 1},
+                     {"runtime": "auto", "api_key": "secret"}):
+            with self.subTest(body=body):
+                response, data = self.post("/api/planner", body)
+                self.assertEqual((response.status, data["ok"]), (400, False))
+                self.assertNotIn("secret", data["error"])
+        self.assertEqual(self.server.bodies("/v1/control/planner"), [])
+        self.assertEqual(self.server.state["planner"]["runtime_status"], RUNTIME_STATUS)
 
     def test_planner_requests_are_validated_before_they_reach_the_server(self):
         self.assertEqual(planner_update({"model": "m", "interval_steps": 5, "api_url": "http://h/v1"}),
@@ -415,6 +573,49 @@ class RedactionTests(HudCase):
         self.server.state["planner"]["last_error"] = self.LEAK
         self.assert_clean(self.get("/api/state")[1]["state"]["planner"]["last_error"])
         self.assert_clean(self.post("/api/planner", {"trigger_now": True})[1]["planner"]["last_error"])
+
+    RUNTIME_LEAK = ("llama-server exited with code 1: failed to open "
+                    "/home/maniax/.local/share/lumine2/models/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf "
+                    "(also tried C:\\Users\\Maniax\\models and /mnt/c/Users/maniax/models); "
+                    "HF_TOKEN=hf_abcdefgh12345678 --api-key sk-local-12345678 password: hunter2 "
+                    "Authorization: Bearer sk-planner-789 control-key-456 "
+                    "https://user:pw@hub.example/api/models?token=query-key-000; n_tokens: 512 of 16384")
+
+    def assert_runtime_clean(self, text):
+        for secret in ("maniax", "Maniax", "hf_abcdefgh12345678", "sk-local-12345678", "hunter2", "sk-planner-789",
+                       "control-key-456", "query-key-000", "user:pw"):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, text)
+        # What is needed to understand the failure is still there.
+        for kept in ("llama-server exited with code 1", "/home/[user]/.local/share/lumine2/models/"
+                     "Qwen4-35B-A3B-GGUF/mmproj-F16.gguf", "C:\\Users\\[user]\\models", "/mnt/c/Users/[user]/models",
+                     "HF_TOKEN=[redacted]", "--api-key [redacted]", "Bearer [redacted]", "n_tokens: 512 of 16384"):
+            with self.subTest(kept=kept):
+                self.assertIn(kept, text)
+
+    def test_redact_runtime_error_removes_user_names_and_tokens(self):
+        self.assert_runtime_clean(redact_runtime_error(self.RUNTIME_LEAK, ("control-key-456", None)))
+        for plain in ("CUDA error: out of memory while allocating 4410 MiB", "model file not found",
+                      "VRAM budget 4410 MiB is below the 6000 MiB this model needs; max tokens: 512",
+                      "llama-server did not answer on its /health route within 120 s"):
+            self.assertEqual(redact_runtime_error(plain, ("control-key-456",)), plain)
+
+    def test_a_local_runtime_error_is_redacted_before_the_page_shows_it(self):
+        self.start(local_runtime=True, control_api_key="control-key-456")
+        self.client.control_api_key = "control-key-456"
+        self.server.state["planner"]["runtime_status"].update(state="error", last_error=self.RUNTIME_LEAK)
+        _, data = self.get("/api/state")
+        status = data["state"]["planner"]["runtime_status"]
+        self.assertEqual(status["state"], "error")
+        self.assert_runtime_clean(status["last_error"])
+        self.assert_runtime_clean(self.post("/api/planner", {"game_vram_reserve_mib": 8192})[1]
+                                  ["planner"]["runtime_status"]["last_error"])
+        self.assertNotIn("maniax", json.dumps(data).lower())
+        # An error that is not text is shown as text, not passed through as it came.
+        self.server.state["planner"]["runtime_status"]["last_error"] = {"path": "/home/maniax/x.gguf"}
+        error = self.get("/api/state")[1]["state"]["planner"]["runtime_status"]["last_error"]
+        self.assertIsInstance(error, str)
+        self.assertNotIn("maniax", error)
 
     def test_the_hud_steers_a_server_that_needs_the_control_key(self):
         self.start(control_api_key="control-key-456")

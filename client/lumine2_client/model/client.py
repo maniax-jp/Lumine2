@@ -47,8 +47,17 @@ MODES = {True: "reasoning", False: "instant"}
 CONTROL_TIMEOUT_SECONDS = 10.0
 PLANNER_PRESETS = ("qwen4", "muse_glimmer_1_5", "generic_vlm")
 REASONING_STRENGTHS = ("low", "medium", "high", "xhigh")
+# Where the planning model runs: "local_llamacpp" has the server start it on its
+# own GPU (llama-server), "external" uses the endpoint in api_url, and "auto"
+# runs it locally when the server has the model files.
+PLANNER_RUNTIMES = ("auto", "local_llamacpp", "external")
+# VRAM the server leaves free for the game when it sizes a local model (MiB).
+DEFAULT_GAME_VRAM_RESERVE_MIB = 10240
+GAME_VRAM_RESERVE_MIB_RANGE = (0, 28672)
+PLANNER_CTX_LEN_RANGE = (2048, 1048576)
 PLANNER_FIELDS = ("enabled", "preset", "model", "api_url", "api_key", "interval_steps",
-                  "reasoning_strength", "trigger_now")
+                  "reasoning_strength", "trigger_now", "runtime", "game_vram_reserve_mib", "ctx_len")
+_PLANNER_INT_RANGES = {"game_vram_reserve_mib": GAME_VRAM_RESERVE_MIB_RANGE, "ctx_len": PLANNER_CTX_LEN_RANGE}
 # /health fields that mirror the control state piggybacked on completions.
 _HEALTH_CONTROL_FIELDS = ("instruction_version", "paused", "active_instruction", "planner_subgoal",
                           "planner_enabled", "planner_preset")
@@ -84,6 +93,20 @@ class ControlState(dict):
     def __init__(self, state, sequence):
         super().__init__(state)
         self.sequence = sequence
+
+
+def check_planner_runtime_fields(fields):
+    """Raise ValueError for a runtime, game_vram_reserve_mib or ctx_len the server would refuse.
+
+    Fields that are absent or None are not checked: they are not sent.
+    """
+    runtime = fields.get("runtime")
+    if runtime is not None and (not isinstance(runtime, str) or runtime not in PLANNER_RUNTIMES):
+        raise ValueError(f"runtime must be one of {', '.join(PLANNER_RUNTIMES)}")
+    for name, (low, high) in _PLANNER_INT_RANGES.items():
+        value = fields.get(name)
+        if value is not None and (type(value) is not int or not low <= value <= high):
+            raise ValueError(f"{name} must be an integer from {low} to {high}")
 
 
 def make_model_client(*, endpoint=None):
@@ -362,10 +385,15 @@ class ModelClient:
         return self._control("get", "planner")
 
     def update_planner_config(self, **fields):
-        """Partially update the Next-Gen Planner; fields left as None are not sent."""
+        """Partially update the Next-Gen Planner; fields left as None are not sent.
+
+        runtime, game_vram_reserve_mib and ctx_len are checked here, so a value
+        the server would refuse raises ValueError without a request.
+        """
         unknown = sorted(set(fields) - set(PLANNER_FIELDS))
         if unknown:
             raise TypeError(f"Unknown planner settings: {', '.join(unknown)}")
+        check_planner_runtime_fields(fields)
         return self._control("post", "planner",
                              {key: value for key, value in fields.items() if value is not None})
 

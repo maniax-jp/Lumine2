@@ -5,6 +5,11 @@
 ``control_api_key`` makes control writes need that bearer token, as the
 server's CONTROL_API_KEY does. ``hold(path)`` keeps replies on a path back
 until a test releases them, after the server has already worked them out.
+``local_runtime=True`` gives a server that runs the planning model itself
+(llama-server on an RTX 5090): its planner has ``runtime``,
+``game_vram_reserve_mib``, ``ctx_len`` and ``runtime_status``, and /health has
+``nextgen_runtime``. Without it the server is one from before those fields: it
+reports none of them and ignores them in a planner update.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +18,29 @@ from threading import Event, Lock, Thread
 
 IDLE_ACTION = ("<|action_start|>0 0 0<|action_sep|><|action_sep|><|action_sep|><|action_sep|>"
                "<|action_sep|><|action_sep|><|action_end|>")
+
+
+RUNTIME_FIELDS = ("runtime", "game_vram_reserve_mib", "ctx_len")
+# The example in the wire contract: MuseGlimmer 1.5 next to SASH and a game.
+RUNTIME_STATUS = {
+    "mode": "auto", "active_mode": "local_llamacpp", "state": "ready", "preset": "muse_glimmer_1_5",
+    "pid": 134500, "listen_url": "http://127.0.0.1:8081/v1/chat/completions",
+    "model_file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "mmproj_file": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "speculative": "none", "ctx_len": 16384,
+    "vram_total_mib": 32607, "vram_free_before_mib": 14650, "game_vram_reserve_mib": 10240,
+    "vram_budget_mib": 4410, "sysram_total_mib": 51200, "sysram_avail_mib": 48900,
+    "fit_strategy": "hybrid_vram_sysram_offload", "last_error": None,
+}
+
+
+def runtime_problem(body):
+    """What is wrong with a planner update's runtime fields, as the server checks them."""
+    if "runtime" in body and body["runtime"] not in ("auto", "local_llamacpp", "external"):
+        return "Invalid runtime"
+    for key, low, high in (("game_vram_reserve_mib", 0, 28672), ("ctx_len", 2048, 1048576)):
+        if key in body and (type(body[key]) is not int or not low <= body[key] <= high):
+            return f"Invalid {key}"
+    return None
 
 
 class Gate:
@@ -24,8 +52,10 @@ class Gate:
 
 
 class ControlServer:
-    def __init__(self, *, legacy=False, engine_backend="sash", mount="", control_api_key=None):
+    def __init__(self, *, legacy=False, engine_backend="sash", mount="", control_api_key=None,
+                 local_runtime=False):
         self.legacy = legacy
+        self.local_runtime = local_runtime
         self.mount = mount
         self.control_api_key = control_api_key
         self.gates = {}
@@ -44,6 +74,9 @@ class ControlServer:
                         "inflight": False},
             "stuck_detector": {"is_stuck": False, "stagnant_steps": 0, "repeat_ratio": 0.12},
         }
+        if local_runtime:
+            self.state["planner"].update(runtime="auto", game_vram_reserve_mib=10240, ctx_len=16384,
+                                         runtime_status=dict(RUNTIME_STATUS))
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -100,6 +133,21 @@ class ControlServer:
             gate.release.wait(10)
         self.reply(handler, status, payload)
 
+    def refit(self):
+        """Bring runtime_status in line with the planner settings, as a restart of the model would."""
+        planner = self.state["planner"]
+        status = planner["runtime_status"]
+        reserve = planner["game_vram_reserve_mib"]
+        status.update(mode=planner["runtime"], game_vram_reserve_mib=reserve, ctx_len=planner["ctx_len"],
+                      vram_budget_mib=max(0, status["vram_free_before_mib"] - reserve))
+        if planner["runtime"] == "external":
+            status.update(state="external", active_mode="external", fit_strategy="external",
+                          model_file=None, mmproj_file=None, speculative="none")
+        elif status["state"] == "external":
+            status.update(RUNTIME_STATUS, mode=planner["runtime"], game_vram_reserve_mib=reserve,
+                          ctx_len=planner["ctx_len"],
+                          vram_budget_mib=max(0, RUNTIME_STATUS["vram_free_before_mib"] - reserve))
+
     def route(self, method, path, body, headers):
         state = self.state
         if path == "/health":
@@ -112,6 +160,8 @@ class ControlServer:
                               planner_enabled=state["planner"]["enabled"],
                               planner_preset=state["planner"]["preset"],
                               planner_subgoal=state["planner"]["active_subgoal"])
+                if self.local_runtime:
+                    health["nextgen_runtime"] = state["planner"]["runtime_status"]
             return 200, health
         if path == "/reset":
             return 200, {"status": "ok"}
@@ -155,9 +205,15 @@ class ControlServer:
             state["paused"] = False
             state["force_next_thought"] = bool(body.get("force_thinking"))
         elif action == "planner":
+            if self.local_runtime and runtime_problem(body):
+                return 400, {"detail": runtime_problem(body)}
             for key, value in body.items():
+                if key in RUNTIME_FIELDS and not self.local_runtime:
+                    continue  # a field this server has never heard of
                 if key not in ("trigger_now", "api_key"):
                     state["planner"][key] = value
+            if self.local_runtime:
+                self.refit()
             if body.get("trigger_now"):
                 state["planner"]["subgoal_version"] += 1
                 state["planner"]["active_subgoal"] = f"sub-goal {state['planner']['subgoal_version']}"

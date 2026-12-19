@@ -194,13 +194,42 @@ The planning model runs on the server, whose engine backend (`sash`, `hybrid` or
   --web-hud --instruction-file .\instruction.txt
 ```
 
+<a id="local-rtx-5090"></a>
+
+**Local execution on one RTX 5090 (32 GB VRAM) + 64 GB system RAM.** The server can run `Qwen4-35B-A3B` and `MuseGlimmer 1.5` itself, natively through `llama-server` on the same GPU as the game, with no second machine and no cloud endpoint. There are two modes, selected by the server's engine backend:
+
+| Mode | Server backend | VRAM is shared by | Local model placement |
+|---|---|---|---|
+| **Hybrid** | `hybrid` (or `sash` with the planner enabled) | Game (about 10 GiB) + SASH action model (about 14.5 GiB) + planning model | The remaining 4.5 to 6 GiB of VRAM, with the rest of the model in system RAM; no speculative decoder |
+| **Direct** | `nextgen_vlm` | Game (about 10 GiB) + the model, which plays by itself; SASH is not loaded | Fully or almost fully on the GPU with a speculative decoder: `draft-mtp` for Qwen4, `draft-dflash` for MuseGlimmer 1.5 |
+
+The server keeps `game_vram_reserve_mib` of VRAM free for the game (`10240` MiB by default) and fits the model into what is left. Set it and the runtime from Client:
+
+```powershell
+# at startup: run the preset locally and keep 10 GiB of VRAM for the game
+.\.venv\Scripts\python.exe run.py --game "cyberpunk_2077_en" `
+  --planner-preset qwen4 --planner-runtime auto --game-vram-reserve-mib 10240 --web-hud
+
+# while playing: give a heavier game 12 GiB, then look at the result
+lumine2-steer planner --game-vram-reserve-mib 12288
+lumine2-steer status
+```
+
+| Option | Client startup | `lumine2-steer planner` | Values |
+|---|---|---|---|
+| Runtime | `--planner-runtime` | `--runtime` | `auto` (local when the server has the model files), `local_llamacpp`, `external` |
+| Game VRAM reserve | `--game-vram-reserve-mib` | `--game-vram-reserve-mib` | `0` to `28672` MiB |
+| Context length | `--planner-ctx-len` | `--ctx-len` | `2048` to `1048576` tokens |
+
+`lumine2-steer status` and the Web HUD's **Local Runtime & RTX 5090 Memory Budget** card show the runtime state (`ready`, `starting`, `stopped`, `error`), the loaded GGUF file, the offload strategy, the speculative decoder and the VRAM budget. See [local execution](client/docs/CONFIGURATION.md#local-runtime) for the details.
+
 **Live external steering.** Three tools change the instruction during gameplay:
 
 | Tool | How to use it |
 |---|---|
-| `lumine2-steer` | From another terminal or an orchestrator: `lumine2-steer set "右の建物に入ってアイテムを回収して"`, `lumine2-steer pause`, `lumine2-steer resume`, `lumine2-steer status`, `lumine2-steer planner --enable --preset qwen4` |
+| `lumine2-steer` | From another terminal or an orchestrator: `lumine2-steer set "右の建物に入ってアイテムを回収して"`, `lumine2-steer pause`, `lumine2-steer resume`, `lumine2-steer status`, `lumine2-steer planner --enable --preset qwen4`, `lumine2-steer planner --game-vram-reserve-mib 12288` |
 | `--instruction-file PATH` | Client watches a UTF-8 text file. Save new text into it and that text becomes the instruction |
-| `--web-hud` | Client serves a control panel at `http://127.0.0.1:8765/`: objective, planner sub-goal, stuck detector, Pause/Resume, planner presets and an instruction box (`Ctrl+Enter` sends) |
+| `--web-hud` | Client serves a control panel at `http://127.0.0.1:8765/`: objective, planner sub-goal, stuck detector, Pause/Resume, planner presets, the local runtime with its Game VRAM Reserve field and an instruction box (`Ctrl+Enter` sends) |
 
 Instructions can be in any language, including Japanese, English and Chinese. Pausing releases every key and mouse button the model holds and keeps screen capture open, so the agent resumes at once. A pause or a new instruction also discards every reply and action the model produced before it: the next action comes from a frame captured afterwards.
 

@@ -501,10 +501,27 @@ def describe_event(event):
     return f"[Steering] {kind}: {event.get('error', '')}"
 
 
+# What a server that runs the planning model itself reports about it, in
+# planner.runtime_status of a control state and in nextgen_runtime of /health.
+# The process id and listen address are of no use to a person steering the agent.
+RUNTIME_STATUS_FIELDS = ("state", "mode", "active_mode", "preset", "model_file", "mmproj_file", "fit_strategy",
+                         "speculative", "ctx_len", "vram_total_mib", "vram_free_before_mib", "vram_budget_mib",
+                         "game_vram_reserve_mib", "sysram_total_mib", "sysram_avail_mib", "last_error")
+
+
+def summarize_runtime_status(status):
+    """The displayed fields of a runtime_status, or None when the server sent none."""
+    if not isinstance(status, dict):
+        return None
+    return {key: status.get(key) for key in RUNTIME_STATUS_FIELDS}
+
+
 def summarize_state(state):
     """Flatten a control state, a completion's control object or /health for display."""
     state = state if isinstance(state, dict) else {}
     planner = state.get("planner") if isinstance(state.get("planner"), dict) else {}
+    # Servers from before the local runtime send neither; /health has it at the top.
+    runtime_status = summarize_runtime_status(planner.get("runtime_status", state.get("nextgen_runtime")))
     stuck = state.get("stuck_detector") if isinstance(state.get("stuck_detector"), dict) else None
     history = []
     for entry in state.get("instruction_history") or []:
@@ -530,6 +547,10 @@ def summarize_state(state):
             "last_latency_ms": planner.get("last_latency_ms"),
             "last_error": planner.get("last_error"),
             "inflight": planner.get("inflight"),
+            "runtime": planner.get("runtime"),
+            "game_vram_reserve_mib": planner.get("game_vram_reserve_mib"),
+            "ctx_len": planner.get("ctx_len"),
+            "runtime_status": runtime_status,
         },
         "stuck_detector": None if stuck is None else {
             "is_stuck": stuck.get("is_stuck"),
