@@ -600,6 +600,50 @@ class RedactionTests(HudCase):
                       "llama-server did not answer on its /health route within 120 s"):
             self.assertEqual(redact_runtime_error(plain, ("control-key-456",)), plain)
 
+    def test_a_user_name_with_spaces_is_redacted_as_one_path_segment(self):
+        for leak, shown in (
+                ("C:\\Users\\Jane Doe\\models\\x", "C:\\Users\\[user]\\models\\x"),
+                ("C:\\\\Users\\\\Jane Doe\\\\models", "C:\\\\Users\\\\[user]\\\\models"),
+                ("C:/Users/Jane Doe/models/x.gguf", "C:/Users/[user]/models/x.gguf"),
+                ("/Users/Jane van Doe/Library/x", "/Users/[user]/Library/x"),
+                ("/home/jane doe/.cache/x and /home/maniax/y", "/home/[user]/.cache/x and /home/[user]/y"),
+                ("cannot open 'C:\\Users\\Jane Doe'", "cannot open 'C:\\Users\\[user]'"),
+                ('cwd "/home/jane doe" is missing', 'cwd "/home/[user]" is missing'),
+                # The name stops at a quote, a line end or a drive, and never runs past its own segment.
+                ("no /home/maniax and no C:\\Users\\Jane Doe\\x", "no /home/[user] and no C:\\Users\\[user]\\x"),
+                ("see /home/maniax\nthen logs/out.txt", "see /home/[user]\nthen logs/out.txt"),
+                ("/home/maniax is missing", "/home/[user] is missing")):
+            with self.subTest(leak=leak):
+                text = redact_runtime_error(leak)
+                self.assertEqual(text, shown)
+                for name in ("Jane", "Doe", "jane", "doe", "van", "maniax"):
+                    self.assertNotIn(name, text)
+
+    def test_a_quoted_value_after_a_key_or_token_flag_is_redacted_whole(self):
+        for leak, shown in (
+                ('--api-key "my secret token" --port 8080', '--api-key "[redacted]" --port 8080'),
+                ("--api-key 'secret' --port 8080", "--api-key '[redacted]' --port 8080"),
+                ('--api-key="my secret token" -c 4096', '--api-key="[redacted]" -c 4096'),
+                ("--hf-token 'my secret token'; exit 1", "--hf-token '[redacted]'; exit 1"),
+                ('-token "my secret token"', '-token "[redacted]"'),
+                ('api_key="my secret token", port=8080', 'api_key="[redacted]", port=8080'),
+                ("api_key='my secret token' port=8080", "api_key='[redacted]' port=8080"),
+                ('{"api_key": "my secret token", "port": 8080}', '{"api_key": "[redacted]", "port": 8080}'),
+                ("password: 'my secret token' was refused", "password: '[redacted]' was refused"),
+                ('--password "my \\"secret\\" token" -v', '--password "[redacted]" -v'),
+                ("['llama-server', '--api-key', 'my secret token', '-v']",
+                 "['llama-server', '--api-key', '[redacted]', '-v']"),
+                # A quote that is never closed hides the rest of its line only.
+                ('--api-key "my secret token\nnext line', '--api-key "[redacted]\nnext line'),
+                # Values without quotes are redacted as before.
+                ("--api-key secret --port 8080", "--api-key [redacted] --port 8080"),
+                ("api_key=secret&x=1", "api_key=[redacted]&x=1")):
+            with self.subTest(leak=leak):
+                text = redact_runtime_error(leak)
+                self.assertEqual(text, shown)
+                for word in ("my", "secret", "token\""):
+                    self.assertNotIn(word, text.replace("--hf-token", "").replace("-token", ""))
+
     def test_a_local_runtime_error_is_redacted_before_the_page_shows_it(self):
         self.start(local_runtime=True, control_api_key="control-key-456")
         self.client.control_api_key = "control-key-456"

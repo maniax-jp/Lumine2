@@ -71,19 +71,33 @@ def redact(text, secrets=()):
 # A local model's failure text comes from llama-server and the file system: it
 # names paths inside the server user's home directory and may repeat a
 # download token or a key given on a command line.
-_HOME_DIRECTORY = re.compile(r"([\\/](?:home|Users)[\\/]+)[^\\/\s\"'<>:|*?]+", re.I)
+# The user name is one whole path segment and may hold spaces ("Jane Doe"). Spaces
+# are taken only when the segment then ends at a path separator or a quote, so
+# the words after a bare "/home/name" are kept.
+_NAME_PART = r"[^\\/\s\"'<>:|*?]+"
+_HOME_DIRECTORY = re.compile(
+    rf"([\\/](?:home|Users)[\\/]+)(?:{_NAME_PART}(?:[ \t]+{_NAME_PART})+(?=[\\/\"'])|{_NAME_PART})", re.I)
 _KNOWN_TOKEN = re.compile(r"\b(?:hf_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,})")
+# A value in quotes is taken up to its closing quote (or the end of the line when
+# it is not closed), so spaces inside it do not end the redaction early.
 _NAMED_SECRET = re.compile(
-    r"((?:--?(?:api[-_]?key|hf[-_]?token|token|password)(?:\s+|=)"
-    r"|\b[A-Za-z0-9_]*(?:api[-_]?key|token(?!s)|secret|password|passwd)[A-Za-z0-9_]*[\"']?\s*[=:]\s*)[\"']?)"
-    r"[^\s\"',;&]+", re.I)
+    r"((?:--?(?:api[-_]?key|hf[-_]?token|token|password)(?:\s+|=|[\"'],\s*)"
+    r"|\b[A-Za-z0-9_]*(?:api[-_]?key|token(?!s)|secret|password|passwd)[A-Za-z0-9_]*[\"']?\s*[=:]\s*))"
+    r"(?:(\")(?:[^\"\\\r\n]|\\.)*(?:(\")|(?=[\r\n]|\Z))"
+    r"|(')(?:[^'\\\r\n]|\\.)*(?:(')|(?=[\r\n]|\Z))"
+    r"|([\"']?)[^\s\"',;&]+)", re.I)
+
+
+def _redact_named_secret(match):
+    prefix, double, double_end, single, single_end, loose = match.groups()
+    return prefix + (double or single or loose or "") + REDACTED + (double_end or single_end or "")
 
 
 def redact_runtime_error(text, secrets=()):
     """redact(), and also user names in home directory paths and tokens, for a local runtime's error."""
     text = redact(text, secrets)
     text = _KNOWN_TOKEN.sub(REDACTED, text)
-    text = _NAMED_SECRET.sub(lambda match: match.group(1) + REDACTED, text)
+    text = _NAMED_SECRET.sub(_redact_named_secret, text)
     return _HOME_DIRECTORY.sub(lambda match: match.group(1) + REDACTED_USER, text)
 
 
